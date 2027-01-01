@@ -5,10 +5,10 @@
 An offline, native Windows control app for the **CIDOO C80** keyboard — a replacement for the
 vendor's browser-only WebHID configurator (`cidoo.illumipc.com`).
 
-> **Status:** stages 1–6 done — protocol core, raw Win32 HID transport, diagnostic CLI, full
-> read-only configuration backup, lighting writes, keymap/settings writes, macro writes and magnetic
-> settings (triggers, dead band, switch types, SOCD) are implemented and verified on a real C80
-> over USB (158 unit tests pass). The WPF app (stage 7) is next; firmware/bootloader is out of scope.
+> **Status:** stages 1–7 done — protocol core, raw Win32 HID transport, diagnostic CLI, full
+> read-only configuration backup, lighting/keymap/settings/macro/magnetic writes and the WPF desktop
+> app (Fluent UI in the style of Wintoys) are implemented and verified on a real C80 over USB
+> (158 unit tests pass). Firmware/bootloader is out of scope.
 
 The keyboard is a standard USB HID device. Its vendor configurator is a web page that talks to the
 keyboard through WebHID, and the protocol is plain binary reports. Nothing in the device requires
@@ -70,7 +70,7 @@ src/
   Cidoo.Core/            net8.0 — protocol codecs, DeviceSession, Lighting/Keymap/Settings/Macro/Magnetic services, backup
   Cidoo.Hid/             net8.0-windows — Win32 HID transport (SetupAPI + overlapped I/O)
   Cidoo.Cli/             net8.0-windows — cidoo.exe: probe | info | dump | backup | light | keys | settings | macros | magnetic
-  Cidoo.App/             WPF app (stage 7, not created yet)
+  Cidoo.App/             net8.0-windows WPF desktop app (Cidoo.exe)
 tests/
   Cidoo.Core.Tests/      xUnit tests (live-capture golden packets, session behaviour, backup JSON)
 docs/
@@ -257,6 +257,42 @@ cidoo magnetic socd clear-configs
   the power bit; key names or raw HID usages are accepted for key1/key2.
 - Not exposed yet: calibration/ADC/trigger-test sub-commands, advanced keys (`0x22`), gamepad mode.
 
+## Desktop app
+
+`src/Cidoo.App` is a WPF app styled after Wintoys / Fluent Design (not a clone): Mica backdrop via
+DWM, custom title bar, left navigation rail, rounded cards, Segoe UI Variable, light/dark theme
+following Windows (toggle in the title bar), accent colour. It talks to the keyboard through the same
+`Cidoo.Core` services as the CLI, so every write is acknowledged, flash-waited where needed and
+verified by reading the value back.
+
+![Lighting page in light theme](docs/images/app-lighting.png)
+
+![Settings page in dark theme](docs/images/app-settings-dark.png)
+
+```powershell
+dotnet run --project src/Cidoo.App
+# or the built executable:
+src\Cidoo.App\bin\Debug\net8.0-windows\Cidoo.exe [device|lighting|keys|macros|magnetic|settings|about] [light|dark]
+```
+
+- **Device** — product, firmware, build timestamp, serial, connection mode, battery, capabilities
+  chips, raw SupportData; Refresh and **Save backup…** (JSON, same format as `cidoo backup`).
+- **Lighting** — main/side effect config (channel, effect, brightness, speed, direction,
+  foreground/background colours, timer, full colour, power) with read-back; per-key colour editor
+  with a visual 75% keyboard layout, palette, hex input, fill/clear and layer write (L0/L1).
+- **Keys** — visual default/Fn layer keymap: click a key, assign a standard HID key or reset it to
+  default; non-default bindings are highlighted and badged (macro bindings show `M<slot>`).
+- **Macros** — 10 slots, step editor (key, press/release, delay), save/clear, bind to a key on the
+  default or Fn layer.
+- **Magnetic** — per-key trigger settings (single slot or all 132), dead band, switch types, SOCD
+  power/configs.
+- **Settings** — lock flags, polling rate, sleep-timer reference; verified by read-back.
+- **About** — version and disclaimer.
+
+Limitations of the app for now: UI text is English only; backup restore from a JSON file, advanced
+keys, calibration/ADC and gamepad mode are not in the UI yet (all available Core/CLI reads still
+work; see the roadmap).
+
 ## Roadmap
 
 - [x] **1. Core + CLI**: HID enumeration, session queue with matching/retries, handshake, product
@@ -273,10 +309,13 @@ cidoo magnetic socd clear-configs
 - [x] **6. Magnetic settings**: per-key triggers (`0x21` [4]=`0x18`), dead band (`0x26`), SOCD
   (`0x24`), switch types (`0x25`) — written and verified by read-back on the C80. Calibration/ADC,
   advanced keys and gamepad mode are not exposed yet.
-- [ ] **7. WPF app**: Wintoys-inspired Fluent UI, device status, lighting editor, keymap editor,
-  macro editor, magnetic settings, profile backup/restore.
-- [ ] **8. Firmware / bootloader (`0x0B`)**: out of scope initially. It is the only brick-risk
-  operation and is deliberately deferred until everything else is proven on real hardware.
+- [x] **7. WPF app**: Wintoys-inspired Fluent UI (Mica, navigation rail, cards, light/dark theme),
+  device status + backup export, lighting editor with per-key canvas, keymap editor, macro editor,
+  magnetic settings, settings pages — built and checked on a live C80.
+- [ ] **8. Firmware / bootloader (`0x0B`)**: out of scope. It is the only brick-risk operation and
+  stays deliberately unimplemented.
+- Later ideas: restore a backup JSON into the device, calibration/ADC UI, advanced keys, gamepad
+  mode, Russian UI localization.
 
 ## Safety principles
 

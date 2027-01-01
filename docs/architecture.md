@@ -2,9 +2,9 @@
 
 [English](architecture.md) | [Русский](architecture.ru.md)
 
-Status: stack decided (C# / .NET 8, WPF, raw Win32 HID). Stages 1–6 (Core + Hid + CLI, full
-read-only configuration backup, lighting/keymap/settings/macro writes, magnetic settings) are
-implemented and verified on a real C80; the WPF app is stage 7, firmware/bootloader is out of scope.
+Status: stack decided (C# / .NET 8, WPF, raw Win32 HID). Stages 1–7 (Core + Hid + CLI, full
+read-only configuration backup, lighting/keymap/settings/macro/magnetic writes, WPF desktop app)
+are implemented and verified on a real C80; firmware/bootloader is out of scope.
 
 ## Principles
 
@@ -40,7 +40,11 @@ src/
     HotplugWatcher.cs    Device arrival/removal notification                  [stage 7 / later]
   Cidoo.Cli/             net8.0-windows, cidoo.exe                            [implemented, stages 1-6]
     probe | info | dump | backup | light | keys | settings | macros | magnetic
-  Cidoo.App/             net8.0-windows WPF (MVVM)                            [stage 7]
+  Cidoo.App/             net8.0-windows WPF (MVVM)                            [implemented, stage 7]
+    MainWindow + Views (Device, Lighting, Keys, Macros, Magnetic, Settings, About)
+    ViewModels (one per page, DeviceService with one serialized session)
+    Themes/Light.xaml, Themes/Dark.xaml, Themes/Styles.xaml (Fluent controls, keyboard key button)
+    Infrastructure/ThemeManager, WindowBackdrop (DWM Mica, dark title bar, rounded corners)
 tests/
   Cidoo.Core.Tests/      xUnit: live-capture golden packets, session, parsers, services, JSON [158 tests]
 ```
@@ -106,6 +110,17 @@ Implemented details (stage 1):
   (`0x24`, 2 pages with ACK) and power toggle. Paged/ACK writes reuse the vendor pattern (100 ms
   ACK wait, fire-and-forget fallback). Calibration/ADC, advanced keys and gamepad mode are not
   exposed.
+- Desktop app (stage 7): WPF MVVM, no third-party packages. `DeviceService` owns one HID
+  session and serializes all page operations; each page ViewModel loads its data on activation and
+  runs writes through the same Core services as the CLI. `WindowBackdrop` sets DWM rounded corners,
+  dark title bar attribute and the Windows 11 Mica backdrop (`DWMWA_SYSTEMBACKDROP_TYPE = 2`,
+  `DwmExtendFrameIntoClientArea(-1)`, transparent WPF background, `WindowChrome GlassFrameThickness=-1`);
+  on older Windows it falls back to a solid themed background. Themes are two `ResourceDictionary`
+  files (`Light.xaml` / `Dark.xaml`) swapped at runtime; controls (buttons, toggle switch, slider,
+  text box, combo box, navigation list, key button, palette swatch) are styled in `Styles.xaml`.
+  The visual keyboard uses the layout rectangles from `C80KeyLayout` on a 640 x 264 canvas and is
+  shared by the Lighting per-key editor and the Keys page. The app accepts an optional startup page
+  and theme override: `Cidoo.exe [page] [light|dark]`.
 
 ## Safety rules
 
@@ -140,7 +155,7 @@ Fluent Design **in the style of Wintoys**, not a clone of its layout or assets:
 | 4 | Keymap / Fn / settings writes | Remap a key, press it, verify; restore from backup | **done (read-back)** — `cidoo keys set/clear`, `cidoo settings set`; slot A→B (default) and S→C (Fn), lockWin 1→0→1, poll rate 8→4→8; original state restored; 127 tests |
 | 5 | Macros | Record and play a macro on hardware | **done (read-back)** — `cidoo macros set/bind/clear`; slot 0 with 2 steps written and read back, bound to key slot 68, unbound and cleared; 142 tests. Physical key-press playback left to manual check |
 | 6 | Magnetic settings (dead band, rapid trigger, SOCD, calibration, poll rate, gamepad) | Read-modify-write round-trip + observable effect | **done (read-back)** — `cidoo magnetic trigger/deadband/axis/socd ...`; trigger key 68 170→200→170 + reset, dead band key 68 5/7 + reset, axis 0x14 normalised to 0x07 then restored 0x13, SOCD config + power on/off; final state equals pre-test backup; 158 tests. Calibration/ADC, advanced keys and gamepad mode not exposed |
-| 7 | WPF app | Manual use on the C80; works with network disabled | planned |
+| 7 | WPF app | Manual use on the C80; works with network disabled | **done** — Wintoys-style Fluent UI (Mica, nav rail, cards, light/dark), pages Device/Lighting/Keys/Macros/Magnetic/Settings/About; every page launched against a live C80 and checked visually (light + dark); CLI/Core writes verified; app writes call the same read-back-verified services. Remaining: backup restore UI, calibration/advanced keys/gamepad UI, RU localization |
 
 ## Open decisions
 
