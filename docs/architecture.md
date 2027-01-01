@@ -2,9 +2,9 @@
 
 [English](architecture.md) | [Русский](architecture.ru.md)
 
-Status: stack decided (C# / .NET 8, WPF, raw Win32 HID). Stages 1–5 (Core + Hid + CLI, full
-read-only configuration backup, lighting writes, keymap/settings writes, macro writes) are
-implemented and verified on a real C80; magnetic settings start at stage 6, the WPF app is stage 7.
+Status: stack decided (C# / .NET 8, WPF, raw Win32 HID). Stages 1–6 (Core + Hid + CLI, full
+read-only configuration backup, lighting/keymap/settings/macro writes, magnetic settings) are
+implemented and verified on a real C80; the WPF app is stage 7, firmware/bootloader is out of scope.
 
 ## Principles
 
@@ -29,19 +29,20 @@ src/
     Session/             CommandRequest, SessionOptions, DeviceSession (single + paged reads)
     Backup/              ConfigReader, DeviceBackup model, BackupJson                [stage 2]
     Commands/            LightingService (stage 3), KeymapService + SettingsService + StoringWaiter
-                         (stage 4), MacroService (stage 5); magnetic services                   [stage 6+]
-    Model/               C80KeyLayout (82 physical keys -> 132 slots) + profile models       [stage 4+]
-    Profiles/            JSON profile export/import + restore logic                          [stage 6+]
+                         (stage 4), MacroService (stage 5), MagneticService: triggers, dead band,
+                         axis/switch types, SOCD (stage 6)                                      [done]
+    Model/               C80KeyLayout (82 physical keys -> 132 slots) + profile models       [stage 7]
+    Profiles/            JSON profile export/import + restore logic                          [stage 7]
   Cidoo.Hid/             net8.0-windows                                       [implemented, stage 1]
     HidDeviceEnumerator  SetupAPI enumeration, usage page/usage filter, metadata via access=0
     HidDevice            CreateFile + overlapped ReadFile loop + overlapped WriteFile
     Native/              P/Invoke declarations
     HotplugWatcher.cs    Device arrival/removal notification                  [stage 7 / later]
-  Cidoo.Cli/             net8.0-windows, cidoo.exe                            [implemented, stages 1-5]
-    probe | info | dump | backup | light | keys | settings | macros
+  Cidoo.Cli/             net8.0-windows, cidoo.exe                            [implemented, stages 1-6]
+    probe | info | dump | backup | light | keys | settings | macros | magnetic
   Cidoo.App/             net8.0-windows WPF (MVVM)                            [stage 7]
 tests/
-  Cidoo.Core.Tests/      xUnit: live-capture golden packets, session, parsers, services, JSON [142 tests]
+  Cidoo.Core.Tests/      xUnit: live-capture golden packets, session, parsers, services, JSON [158 tests]
 ```
 
 ### Data flow
@@ -99,6 +100,12 @@ Implemented details (stage 1):
   5 pages (`0x19 [1]=slot`, ACK on `0x19 [1]=slot` per page with fire-and-forget fallback), clears
   with `delMacroValue` + zeroed image. Binding a macro to a key is a regular keymap slot
   (`code1=0x10`, `hidCode` = physical key usage, `code3` = macro slot) written via `KeymapService`.
+- Magnetic settings (stage 6): `MagneticService` reads/writes per-key triggers (`0x21` [4]=`0x18`
+  groups, fire-and-forget, read-back verified per key; reset sub `0x06`), dead band (`0x26`, 5
+  pages with ACK) and switch types (`0x25`, 3 pages with ACK) with read-modify-write, SOCD data
+  (`0x24`, 2 pages with ACK) and power toggle. Paged/ACK writes reuse the vendor pattern (100 ms
+  ACK wait, fire-and-forget fallback). Calibration/ADC, advanced keys and gamepad mode are not
+  exposed.
 
 ## Safety rules
 
@@ -132,7 +139,7 @@ Fluent Design **in the style of Wintoys**, not a clone of its layout or assets:
 | 3 | Lighting writes (effects, per-key) | Change lighting from CLI, observe on device, persists after replug | **done (read-back)** — `cidoo light set`, `cidoo light perkey set`; 83 tests; original state restored. Replug persistence to be confirmed by hand |
 | 4 | Keymap / Fn / settings writes | Remap a key, press it, verify; restore from backup | **done (read-back)** — `cidoo keys set/clear`, `cidoo settings set`; slot A→B (default) and S→C (Fn), lockWin 1→0→1, poll rate 8→4→8; original state restored; 127 tests |
 | 5 | Macros | Record and play a macro on hardware | **done (read-back)** — `cidoo macros set/bind/clear`; slot 0 with 2 steps written and read back, bound to key slot 68, unbound and cleared; 142 tests. Physical key-press playback left to manual check |
-| 6 | Magnetic settings (dead band, rapid trigger, SOCD, calibration, poll rate, gamepad) | Read-modify-write round-trip + observable effect | planned |
+| 6 | Magnetic settings (dead band, rapid trigger, SOCD, calibration, poll rate, gamepad) | Read-modify-write round-trip + observable effect | **done (read-back)** — `cidoo magnetic trigger/deadband/axis/socd ...`; trigger key 68 170→200→170 + reset, dead band key 68 5/7 + reset, axis 0x14 normalised to 0x07 then restored 0x13, SOCD config + power on/off; final state equals pre-test backup; 158 tests. Calibration/ADC, advanced keys and gamepad mode not exposed |
 | 7 | WPF app | Manual use on the C80; works with network disabled | planned |
 
 ## Open decisions

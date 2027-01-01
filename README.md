@@ -5,10 +5,10 @@
 An offline, native Windows control app for the **CIDOO C80** keyboard — a replacement for the
 vendor's browser-only WebHID configurator (`cidoo.illumipc.com`).
 
-> **Status:** stages 1–5 done — protocol core, raw Win32 HID transport, diagnostic CLI, full
-> read-only configuration backup, lighting writes, keymap/settings writes and macro writes are
-> implemented and verified on a real C80 over USB (142 unit tests pass). Magnetic settings and
-> the WPF app come next.
+> **Status:** stages 1–6 done — protocol core, raw Win32 HID transport, diagnostic CLI, full
+> read-only configuration backup, lighting writes, keymap/settings writes, macro writes and magnetic
+> settings (triggers, dead band, switch types, SOCD) are implemented and verified on a real C80
+> over USB (158 unit tests pass). The WPF app (stage 7) is next; firmware/bootloader is out of scope.
 
 The keyboard is a standard USB HID device. Its vendor configurator is a web page that talks to the
 keyboard through WebHID, and the protocol is plain binary reports. Nothing in the device requires
@@ -67,9 +67,9 @@ vendor web app (not native, still depends on WebHID quirks and the obfuscated ve
 
 ```
 src/
-  Cidoo.Core/            net8.0 — protocol codecs, DeviceSession, Lighting/Keymap/Settings/Macro services, backup
+  Cidoo.Core/            net8.0 — protocol codecs, DeviceSession, Lighting/Keymap/Settings/Macro/Magnetic services, backup
   Cidoo.Hid/             net8.0-windows — Win32 HID transport (SetupAPI + overlapped I/O)
-  Cidoo.Cli/             net8.0-windows — cidoo.exe: probe | info | dump | backup | light | keys | settings | macros
+  Cidoo.Cli/             net8.0-windows — cidoo.exe: probe | info | dump | backup | light | keys | settings | macros | magnetic
   Cidoo.App/             WPF app (stage 7, not created yet)
 tests/
   Cidoo.Core.Tests/      xUnit tests (live-capture golden packets, session behaviour, backup JSON)
@@ -102,6 +102,7 @@ dotnet run --project src/Cidoo.Cli -- light get
 dotnet run --project src/Cidoo.Cli -- keys get --layer default
 dotnet run --project src/Cidoo.Cli -- settings get
 dotnet run --project src/Cidoo.Cli -- macros get
+dotnet run --project src/Cidoo.Cli -- magnetic get
 ```
 
 `cidoo info` on a connected C80:
@@ -227,6 +228,35 @@ cidoo macros clear --slot 0
   and the physical playback of a bound macro were verified only by read-back, not by an automated
   key-press test.
 
+`cidoo magnetic` — magnetic switch settings (triggers, dead band, switch types, SOCD):
+
+```
+cidoo magnetic get
+cidoo magnetic trigger get [--index 68] [--all]
+cidoo magnetic trigger set --index 68 --mode 0 --travel 200 --interval1 1 --interval2 1
+cidoo magnetic trigger reset
+cidoo magnetic deadband get [--nonzero]
+cidoo magnetic deadband set --index 68 --top 5 --bottom 7
+cidoo magnetic deadband reset
+cidoo magnetic axis get
+cidoo magnetic axis set --index 68 --switch 0x13
+cidoo magnetic socd get
+cidoo magnetic socd power on|off
+cidoo magnetic socd set-config --index 0 --state 1 --model 0 --key1 A --key2 B
+cidoo magnetic socd clear-configs
+```
+
+- Trigger values are raw 16-bit units from the trigger config (`0.01 mm` on the C80; travel 170 =
+  1.70 mm, range 0.10–3.40 mm). `trigger set` groups the given keys and sends one packet per
+  variant, then verifies each key's read-back; `trigger reset` sends `0x21 [4]=0x18 [5]=0x06`.
+- `deadband set` is a read-modify-write of the 264-byte image (5 pages, ACK, read-back verified);
+  `axis set` is a read-modify-write of the 132-byte switch image (3 pages, ACK). Note: the C80
+  normalises unknown switch codes when writing (0x14 was read back as 0x07; factory value is
+  0x13), and the CLI reports a mismatch if that happens.
+- `socd` reads/writes the two 40-byte data pages (`state, model, keyCode1, keyCode2` per entry) and
+  the power bit; key names or raw HID usages are accepted for key1/key2.
+- Not exposed yet: calibration/ADC/trigger-test sub-commands, advanced keys (`0x22`), gamepad mode.
+
 ## Roadmap
 
 - [x] **1. Core + CLI**: HID enumeration, session queue with matching/retries, handshake, product
@@ -240,10 +270,11 @@ cidoo macros clear --slot 0
   by read-back on the C80.
 - [x] **5. Macros**: macro slots read/write (`0x19`, 5 pages ACKed), binding to keys via keymap
   `code1=0x10`, clear with `delMacroValue` + zero image — verified by read-back on the C80.
-- [ ] **6. Magnetic switches**: actuation/dead band, rapid trigger, SOCD, any-key calibration, poll
-  rate, gamepad mode — gated by the handshake capability flags.
+- [x] **6. Magnetic settings**: per-key triggers (`0x21` [4]=`0x18`), dead band (`0x26`), SOCD
+  (`0x24`), switch types (`0x25`) — written and verified by read-back on the C80. Calibration/ADC,
+  advanced keys and gamepad mode are not exposed yet.
 - [ ] **7. WPF app**: Wintoys-inspired Fluent UI, device status, lighting editor, keymap editor,
-  macro editor, settings, profile backup/restore.
+  macro editor, magnetic settings, profile backup/restore.
 - [ ] **8. Firmware / bootloader (`0x0B`)**: out of scope initially. It is the only brick-risk
   operation and is deliberately deferred until everything else is proven on real hardware.
 

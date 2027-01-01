@@ -495,6 +495,65 @@ steps start at offset 8, 4 bytes each: `keyCode` (HID usage of the step key), `f
 `code1=0x10 hid=0x04 code3=0x00`, read-back matched on both layers; `keys clear` restored the slot
 to empty. Physical execution of a bound macro (pressing the key) is left to manual verification.
 
+### 3.17 Magnetic setting writes verified on the C80
+
+**Per-key triggers — `0x21` [4]=`0x18`.**
+
+```
+read one key : [5]=0x05, [6]=row, [7]=col   (response: [6]=mode, [7]=travel lo, [9]=interval1 lo,
+                [10]=interval2 lo, [11]=travel hi, [13]=interval1 hi, [14]=interval2 hi,
+                [15..16]=row/col echo)
+reset all    : [5]=0x06 (fire-and-forget)
+write group  : [5..35] = 31-byte payload:
+    [5]      = mode
+    [6..27]  = 22 column bitmasks (bit 0..5 = row; key index = row*22 + col)
+    [28..29] = travel lo (twice)      [32..33] = travel hi (twice)
+    [30]     = interval1 lo           [34]     = interval1 hi
+    [31]     = interval2 lo           [35]     = interval2 hi
+```
+
+One fire-and-forget packet is sent per group of keys that share the same
+`(mode, travel, interval1, interval2)`. Values are raw 16-bit units from the trigger config
+(`0.01 mm` on the C80: travel 170 = 1.70 mm). Live: key 68 (A) travel 170 → 200 wrote and read back
+200 (summary `131 x 170`, `1 x 200`), restored to 170; `reset` restored all 132 keys to
+`mode 0 / travel 170 / interval1 1 / interval2 1`.
+
+**Dead band — `0x26` [1]=`0x01`, 5 pages of 264 bytes (132 keys × top, bottom).**
+
+- Pages: [0]=0x26, [1]=0x01, [2..3]=page, [4]=count (58, 58, 58, 58, 32), [5..]=data; key i at
+  bytes `2i` (top) and `2i+1` (bottom). ACK: `0x26 [1]=0x01` per page (vendor waits ≤100 ms per
+  page, then fire-and-forget); reset writes the same zeroed image.
+- Live: key 68 `top=5 bottom=7` → every page ACKed, read-back matched the whole 264-byte image;
+  zero image reset → read-back all zero.
+
+**Switch types (axis) — `0x25` [1]=`0x01`, 3 pages of 132 bytes (one switch code per key).**
+
+- Pages: [0]=0x25, [1]=0x01, [2..3]=page, [4]=count (58, 58, 16), [5..]=switch bytes; ACK
+  `0x25 [1]=0x01`. Read request is `0x25 [1]=0x02`.
+- Live: writing key 68 = `0x14` was accepted (ACK yes) but read back as `0x07` — the firmware
+  normalises/validates switch codes, so the read-back image differed from the written one.
+  Restoring `0x13` read back `0x13` and matched (factory value on this unit: `0x13` for all 132
+  keys). The CLI reports any such mismatch.
+
+**SOCD — `0x24`.**
+
+```
+data read  : [1]=0x01 -> 2 pages; entry i (page = index/10, slot = index%10) at [5+slot*4]:
+             state, model, keyCode1, keyCode2
+data write : [1]=0x00, [2..3]=page, [4]=0x28, 10 entries x 4 bytes; ACK 0x24 [1]=0x00
+power read : [1]=0x02 -> payload[0] = power, payload[4..5] = key codes
+power write: [1]=0x03, [4]=0x01, [5]=power (fire-and-forget)
+```
+
+- Live: config #0 `state=1 model=0 key1=0x04 (A) key2=0x05 (B)` → 2 pages ACKed, read-back matched;
+  `clear-configs` (zero pages) → read-back 0 configs; power `on` → read-back on; power `off` →
+  read-back off. Final device state matched the pre-test backup.
+
+**Not implemented (documented only).** Calibration / ADC / trigger-test sub-commands
+(`0x21 [4]=0x18 [5]=0x02/0x03/0x07..0x10`), advanced key writes (`0x22`) and gamepad mode write
+(`0x14 [1]=0x03`) are not exposed by the CLI yet; calibration has hardware side effects and is
+deliberately left out until it is needed.
+
 ---
 
 ## 4. Command scheduling (what the vendor driver does) **[js]**
@@ -517,8 +576,11 @@ Our implementation reproduces this queue model, with explicit timeouts, cancella
 
 ## 5. Open questions (to pin during implementation)
 
-- Exact write payloads and save-to-flash semantics for advanced keys (`0x22`), SOCD (`0x24`),
-  switch types (`0x25`), dead band (`0x26`) and trigger settings (`0x21` sub-commands).
+- Advanced key writes (`0x22`), calibration / ADC / trigger-test sub-commands
+  (`0x21 [4]=0x18 [5]=0x02/0x03/0x07..0x10`) and gamepad mode write (`0x14 [1]=0x03`): payloads
+  known from the vendor app, not implemented in the CLI yet.
+- Switch type code table: the C80 normalised a written `0x14` to `0x07`; the full mapping and
+  the effect of each switch type on actuation are not documented yet (factory value is `0x13`).
 - Macro delay-field semantics (delay before vs. after a step) and physical execution of a bound
   macro were verified only by read-back, not by pressing keys in an automated test.
 - Advanced keys / macro / special-key binding codes (`0x12`, `0x13`, `0x17`, `0x18`, `0x19`) are
@@ -549,3 +611,4 @@ Our implementation reproduces this queue model, with explicit timeouts, cancella
 | 2027-01-01 | `V3.22.00` | Lighting writes: main config (`0x07`) via `cidoo light set main` and per-key colours (`0x09`, L0, 8 pages ACKed) via `cidoo light perkey set`; read-back matched after every write; per-key write switched main mode to 10 automatically; original state (config + L0 colours) restored and verified; side config untouched |
 | 2027-01-01 | `V3.22.00` | Keymap and settings writes: default layer slot 68 (A) → B and Fn layer slot 69 (S) → C via `cidoo keys set` (10 pages ACKed per layer, storing flag polled, read-back matched), both cleared back to empty; lockWin toggled 1 → 0 → 1 with handshake verification; poll rate 8 → 4 → 8 with read-back verification; original state restored |
 | 2027-01-01 | `V3.22.00` | Macro writes: slot 0 with steps `B down delay 30, B up delay 10` via `cidoo macros set` (5 pages ACKed, read-back matched), bound to default key slot 68 (A) via `cidoo macros bind` (keymap read-back `code1=0x10 hid=0x04 code3=0x00`), unbound with `cidoo keys clear`, macro slot cleared with `cidoo macros clear` (delMacroValue + zero image, read-back unassigned); original state restored |
+| 2027-01-01 | `V3.22.00` | Magnetic settings: trigger key 68 travel 170 → 200 → 170 (read-back verified each step) and `trigger reset` (all 132 keys back to defaults); dead band key 68 top=5 bottom=7 → read-back matched 264-byte image → zero reset; axis key 68 0x14 normalised to 0x07 by firmware, restored 0x13; SOCD config #0 written/read back, cleared, power on/off read back; final state equals pre-test backup |

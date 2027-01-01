@@ -5,10 +5,11 @@
 Нативное офлайн-приложение для Windows для настройки клавиатуры **CIDOO C80** — замена
 браузерному WebHID-конфигуратору производителя (`cidoo.illumipc.com`).
 
-> **Статус:** этапы 1–5 готовы — ядро протокола, HID-транспорт на чистом Win32, диагностический CLI,
-> полный бэкап конфигурации (только чтение), запись подсветки, запись раскладки/настроек и запись
-> макросов реализованы и проверены на реальной C80 по USB (142 юнит-теста проходят). Далее —
-> магнитные настройки и WPF-приложение.
+> **Статус:** этапы 1–6 готовы — ядро протокола, HID-транспорт на чистом Win32, диагностический CLI,
+> полный бэкап конфигурации (только чтение), запись подсветки, запись раскладки/настроек, запись
+> макросов и магнитные настройки (триггеры, dead band, типы переключателей, SOCD) реализованы и
+> проверены на реальной C80 по USB (158 юнит-тестов проходят). Следующий этап — WPF-приложение
+> (этап 7); прошивка/bootloader — вне рамок.
 
 Клавиатура — обычное USB HID-устройство. Онлайн-драйвер — это веб-страница, которая общается с
 клавиатурой через WebHID, а протокол — простые бинарные отчёты. Устройству не нужны ни браузер, ни
@@ -67,9 +68,9 @@ Mica-фон окна через DWM, собственный заголовок, 
 
 ```
 src/
-  Cidoo.Core/            net8.0 — кодеки протокола, DeviceSession, сервисы подсветки/клавиш/настроек/макросов, бэкап
+  Cidoo.Core/            net8.0 — кодеки протокола, DeviceSession, сервисы подсветки/клавиш/настроек/макросов/магнитки, бэкап
   Cidoo.Hid/             net8.0-windows — HID-транспорт (SetupAPI + overlapped I/O)
-  Cidoo.Cli/             net8.0-windows — cidoo.exe: probe | info | dump | backup | light | keys | settings | macros
+  Cidoo.Cli/             net8.0-windows — cidoo.exe: probe | info | dump | backup | light | keys | settings | macros | magnetic
   Cidoo.App/             WPF-приложение (этап 7, ещё не создано)
 tests/
   Cidoo.Core.Tests/      xUnit-тесты (golden-пакеты из живых дампов, сессия, JSON бэкапа)
@@ -102,6 +103,7 @@ dotnet run --project src/Cidoo.Cli -- light get
 dotnet run --project src/Cidoo.Cli -- keys get --layer default
 dotnet run --project src/Cidoo.Cli -- settings get
 dotnet run --project src/Cidoo.Cli -- macros get
+dotnet run --project src/Cidoo.Cli -- magnetic get
 ```
 
 `cidoo info` на подключённой C80:
@@ -228,6 +230,36 @@ cidoo macros clear --slot 0
   прошивке и физическое воспроизведение привязанного макроса проверены только чтением обратно, а не
   автоматическим нажатием клавиш.
 
+`cidoo magnetic` — магнитные настройки (триггеры, dead band, типы переключателей, SOCD):
+
+```
+cidoo magnetic get
+cidoo magnetic trigger get [--index 68] [--all]
+cidoo magnetic trigger set --index 68 --mode 0 --travel 200 --interval1 1 --interval2 1
+cidoo magnetic trigger reset
+cidoo magnetic deadband get [--nonzero]
+cidoo magnetic deadband set --index 68 --top 5 --bottom 7
+cidoo magnetic deadband reset
+cidoo magnetic axis get
+cidoo magnetic axis set --index 68 --switch 0x13
+cidoo magnetic socd get
+cidoo magnetic socd power on|off
+cidoo magnetic socd set-config --index 0 --state 1 --model 0 --key1 A --key2 B
+cidoo magnetic socd clear-configs
+```
+
+- Значения триггеров — сырые 16-битные единицы из trigger config (`0.01 мм` на C80; travel 170 =
+  1.70 мм, диапазон 0.10–3.40 мм). `trigger set` группирует указанные клавиши и шлёт один пакет на
+  вариант, затем проверяет чтение обратно по каждой клавише; `trigger reset` шлёт
+  `0x21 [4]=0x18 [5]=0x06`.
+- `deadband set` — чтение-изменение-запись 264-байтного образа (5 страниц, ACK, проверка чтением);
+  `axis set` — чтение-изменение-запись 132-байтного образа типов переключателей (3 страницы, ACK).
+  Замечание: C80 нормализует неизвестные коды типов при записи (`0x14` прочитался как `0x07`;
+  заводское значение — `0x13`), и CLI сообщает о таком расхождении.
+- `socd` читает/пишет две 40-байтные страницы данных (`state, model, keyCode1, keyCode2` на запись)
+  и бит питания; для key1/key2 принимаются имена клавиш или сырые HID usage.
+- Пока не выведены в CLI: подкоманды калибровки/ADC/trigger-теста, advanced keys (`0x22`), gamepad mode.
+
 ## Roadmap
 
 - [x] **1. Ядро + CLI**: перечисление HID, очередь сессии с матчингом/ретраями, handshake,
@@ -243,10 +275,11 @@ cidoo macros clear --slot 0
 - [x] **5. Макросы**: чтение/запись слотов макросов (`0x19`, 5 страниц с ACK), привязка к клавишам
   через раскладку `code1=0x10`, очистка через `delMacroValue` + нулевой образ — проверено чтением
   обратно на C80.
-- [ ] **6. Магнитные переключатели**: actuation/dead band, rapid trigger, SOCD, калибровка,
-  poll rate, gamepad mode — с оглядкой на флаги возможностей из handshake.
+- [x] **6. Магнитные настройки**: триггеры по клавишам (`0x21` [4]=`0x18`), dead band (`0x26`),
+  SOCD (`0x24`), типы переключателей (`0x25`) — записаны и проверены чтением обратно на C80.
+  Калибровка/ADC, advanced keys и gamepad mode пока не выведены.
 - [ ] **7. WPF-приложение**: Fluent UI в стиле Wintoys, статус устройства, редактор подсветки,
-  редактор раскладки, редактор макросов, настройки, бэкап/восстановление профилей.
+  редактор раскладки, редактор макросов, магнитные настройки, бэкап/восстановление профилей.
 - [ ] **8. Прошивка / bootloader (`0x0B`)**: изначально вне рамок. Это единственная операция с
   риском «кирпича», и она сознательно отложена, пока всё остальное не проверено на железе.
 
