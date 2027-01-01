@@ -41,6 +41,32 @@ public sealed record ProductInfo
     }
 }
 
+/// <summary>Generic 0x0D page decoding (page 0 = product CSV, page 1 = build timestamp).</summary>
+public static class ProductInfoPageParser
+{
+    public static bool TryParsePage(ReadOnlySpan<byte> packet, out int page, [NotNullWhen(true)] out string? text)
+    {
+        page = -1;
+        text = null;
+        if (packet.Length <= 5 || packet[0] != (byte)CommandId.QueryProductInfo)
+            return false;
+
+        page = (packet[2] << 8) | packet[3];
+        int length = Math.Min(packet[4], packet.Length - 5);
+        text = Encoding.UTF8.GetString(packet.Slice(5, length)).TrimEnd('\0', ' ');
+        return true;
+    }
+
+    public static bool TryParseBuildTimestamp(ReadOnlySpan<byte> packet, [NotNullWhen(true)] out string? timestamp)
+    {
+        timestamp = null;
+        if (!TryParsePage(packet, out int page, out string? text) || page != 1)
+            return false;
+        timestamp = text;
+        return true;
+    }
+}
+
 public static class SerialNumberParser
 {
     /// <summary>Parses response to command 0x15. The C80 returns an empty string over USB.</summary>

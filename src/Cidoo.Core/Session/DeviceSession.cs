@@ -11,11 +11,33 @@ public sealed class DeviceSession : IAsyncDisposable
 {
     private sealed record Waiter(Func<byte[], bool> Matcher, TaskCompletionSource<byte[]> Completion);
 
+    private sealed class CollectWaiter
+    {
+        public CollectWaiter(Func<byte[], bool> matcher, Func<byte[], bool> isLastPacket, int idleTimeoutMs)
+        {
+            Matcher = matcher;
+            IsLastPacket = isLastPacket;
+            IdleTimeoutMs = idleTimeoutMs;
+        }
+
+        public Func<byte[], bool> Matcher { get; }
+        public Func<byte[], bool> IsLastPacket { get; }
+        public int IdleTimeoutMs { get; }
+        public List<byte[]> Packets { get; } = new();
+        public TaskCompletionSource<bool> FirstPacket { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<IReadOnlyList<byte[]>> Completion { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Timer? IdleTimer { get; set; }
+        public bool Done { get; set; }
+    }
+
     private readonly IHidTransport _transport;
     private readonly SessionOptions _options;
     private readonly SemaphoreSlim _requestGate = new(1, 1);
     private readonly object _waiterLock = new();
+    private readonly object _collectLock = new();
     private Waiter? _waiter;
+    private CollectWaiter? _collectWaiter;
     private bool _connected;
 
     public DeviceSession(IHidTransport transport, SessionOptions? options = null)
@@ -54,17 +76,10 @@ public sealed class DeviceSession : IAsyncDisposable
         _connected = true;
     }
 
+    /// <summary>Single-request exchange: waits for one matching response packet.</summary>
     public async Task<byte[]> ExecuteAsync(CommandRequest request, CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(request);
-        if (request.Packets.Count == 0)
-            throw new ArgumentException("Request must contain at least one packet.", nameof(request));
-        foreach (var packet in request.Packets)
-        {
-            if (packet.Length != Packet.Length)
-                throw new ArgumentException($"Every packet must be {Packet.Length} bytes.", nameof(request));
-        }
-
+        ValidateRequest(request);
         if (!IsConnected)
             throw new DeviceNotConnectedException();
 
@@ -125,6 +140,78 @@ public sealed class DeviceSession : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Paged read: sends the request and collects matching packets until <paramref name="isLastPacket"/>
+    /// returns true or the device stays idle for <paramref name="idleTimeoutMs"/> after the last packet.
+    /// The response timeout applies to receiving the first packet only.
+    /// </summary>
+    public async Task<IReadOnlyList<byte[]>> ExecuteCollectAsync(
+        CommandRequest request,
+        Func<byte[], bool> isLastPacket,
+        int idleTimeoutMs = 250,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateRequest(request);
+        ArgumentNullException.ThrowIfNull(isLastPacket);
+        if (!IsConnected)
+            throw new DeviceNotConnectedException();
+
+        await _requestGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!IsConnected)
+                throw new DeviceNotConnectedException();
+
+            int firstTimeoutMs = request.TimeoutMs ?? _options.DefaultTimeoutMs;
+            int retries = Math.Max(0, request.Retries ?? _options.DefaultRetries);
+            int attempts = 1 + retries;
+            var matcher = request.Matcher ?? DefaultMatcher(request.Packets[0][Packet.CommandIndex]);
+
+            for (int attempt = 1; attempt <= attempts; attempt++)
+            {
+                var waiter = new CollectWaiter(matcher, isLastPacket, idleTimeoutMs);
+                waiter.IdleTimer = new Timer(_ => OnCollectIdle(waiter), null, Timeout.Infinite, Timeout.Infinite);
+                lock (_collectLock)
+                {
+                    _collectWaiter = waiter;
+                }
+
+                try
+                {
+                    await SendPacketsAsync(request.Packets, cancellationToken).ConfigureAwait(false);
+                    try
+                    {
+                        await waiter.FirstPacket.Task
+                            .WaitAsync(TimeSpan.FromMilliseconds(firstTimeoutMs), cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                    catch (TimeoutException)
+                    {
+                        continue; // No packet at all on this attempt; retry.
+                    }
+
+                    return await waiter.Completion.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    lock (_collectLock)
+                    {
+                        if (ReferenceEquals(_collectWaiter, waiter))
+                            _collectWaiter = null;
+                        waiter.Done = true;
+                    }
+                    waiter.IdleTimer.Dispose();
+                }
+            }
+
+            throw new CommandTimeoutException(request.Name, attempts, firstTimeoutMs);
+        }
+        finally
+        {
+            _requestGate.Release();
+        }
+    }
+
     public async Task<DeviceStatus> GetDeviceStatusAsync(CancellationToken cancellationToken = default)
     {
         var response = await ExecuteAsync(CommandRequest.Create("handshake", CommandId.Handshake), cancellationToken)
@@ -167,6 +254,18 @@ public sealed class DeviceSession : IAsyncDisposable
         await _transport.DisposeAsync().ConfigureAwait(false);
     }
 
+    private static void ValidateRequest(CommandRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (request.Packets.Count == 0)
+            throw new ArgumentException("Request must contain at least one packet.", nameof(request));
+        foreach (var packet in request.Packets)
+        {
+            if (packet.Length != Packet.Length)
+                throw new ArgumentException($"Every packet must be {Packet.Length} bytes.", nameof(request));
+        }
+    }
+
     private static Func<byte[], bool> DefaultMatcher(byte command) =>
         packet => packet.Length > 0 && packet[Packet.CommandIndex] == command;
 
@@ -195,21 +294,87 @@ public sealed class DeviceSession : IAsyncDisposable
                 _waiter = null;
             }
         }
-
         matched?.Completion.TrySetResult(packet);
+
+        if (matched is null)
+            HandleCollectPacket(packet);
+
         EmitObserved(packet);
+    }
+
+    private void HandleCollectPacket(byte[] packet)
+    {
+        CollectWaiter? accepted = null;
+        List<byte[]>? completed = null;
+
+        lock (_collectLock)
+        {
+            CollectWaiter? cw = _collectWaiter;
+            if (cw is null || cw.Done || !cw.Matcher(packet))
+                return;
+
+            accepted = cw;
+            cw.Packets.Add(packet);
+            if (cw.IsLastPacket(packet))
+            {
+                cw.Done = true;
+                _collectWaiter = null;
+                completed = new List<byte[]>(cw.Packets);
+            }
+            else
+            {
+                cw.IdleTimer?.Change(cw.IdleTimeoutMs, Timeout.Infinite);
+            }
+        }
+
+        if (accepted is null)
+            return;
+        accepted.FirstPacket.TrySetResult(true);
+        if (completed is not null)
+            accepted.Completion.TrySetResult(completed);
+    }
+
+    private void OnCollectIdle(CollectWaiter waiter)
+    {
+        List<byte[]>? result = null;
+        lock (_collectLock)
+        {
+            if (waiter.Done)
+                return;
+            waiter.Done = true;
+            if (ReferenceEquals(_collectWaiter, waiter))
+                _collectWaiter = null;
+            result = new List<byte[]>(waiter.Packets);
+        }
+        waiter.Completion.TrySetResult(result);
     }
 
     private void OnTransportClosed()
     {
         Waiter? waiter;
+        CollectWaiter? collect;
         lock (_waiterLock)
         {
             _connected = false;
             waiter = _waiter;
             _waiter = null;
         }
+        lock (_collectLock)
+        {
+            collect = _collectWaiter;
+            _collectWaiter = null;
+            if (collect is not null)
+                collect.Done = true;
+        }
+
         waiter?.Completion.TrySetException(new DeviceNotConnectedException());
+        if (collect is not null)
+        {
+            var error = new DeviceNotConnectedException();
+            collect.FirstPacket.TrySetException(error);
+            collect.Completion.TrySetException(error);
+        }
+
         try
         {
             Disconnected?.Invoke();

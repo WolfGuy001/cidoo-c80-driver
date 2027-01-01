@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Globalization;
 using System.Text;
+using Cidoo.Core.Backup;
 using Cidoo.Core.Protocol;
 using Cidoo.Core.Session;
 using Cidoo.Hid;
@@ -50,6 +51,7 @@ internal static class Program
             "probe" => Probe(options),
             "info" => await InfoAsync(options).ConfigureAwait(false),
             "dump" => await DumpAsync(options).ConfigureAwait(false),
+            "backup" => await BackupAsync(options).ConfigureAwait(false),
             _ => throw new CliUsageException($"Unknown command '{args[0]}'."),
         };
     }
@@ -143,6 +145,81 @@ internal static class Program
         return 0;
     }
 
+    private static async Task<int> BackupAsync(Options options)
+    {
+        HidDeviceInfo? target = FindTarget(options);
+        if (target is null)
+        {
+            PrintTargetNotFound();
+            return 1;
+        }
+
+        string output = options.Get("out") ?? $"cidoo-c80-backup-{DateTime.Now:yyyyMMdd-HHmmss}.json";
+        var backupOptions = new BackupOptions
+        {
+            IncludeTriggers = !options.Has("no-triggers"),
+            IncludeTransactions = !options.Has("no-trace"),
+        };
+
+        await using var device = new HidDevice(target);
+        await using var session = new DeviceSession(device);
+        await session.ConnectAsync().ConfigureAwait(false);
+
+        var reader = new ConfigReader(
+            session,
+            new BackupDeviceDescriptor(target.VendorId, target.ProductId, target.ProductName),
+            backupOptions);
+        DeviceBackup backup = await reader.ReadAllAsync().ConfigureAwait(false);
+
+        string json = BackupJson.Serialize(backup);
+        string fullPath = Path.GetFullPath(output);
+        string? directory = Path.GetDirectoryName(fullPath);
+        if (!string.IsNullOrEmpty(directory))
+            Directory.CreateDirectory(directory);
+        await File.WriteAllTextAsync(fullPath, json + Environment.NewLine).ConfigureAwait(false);
+
+        PrintBackupSummary(backup, fullPath, Encoding.UTF8.GetByteCount(json));
+        return 0;
+    }
+
+    private static void PrintBackupSummary(DeviceBackup backup, string path, int jsonBytes)
+    {
+        DeviceIdentity id = backup.Identity;
+        LightingBackup light = backup.Lighting;
+        KeymapBackup keymap = backup.Keymap;
+        int assignedMacros = backup.Macros.Count(m => m.IsAssigned);
+
+        Console.WriteLine($"Backup written: {path} ({jsonBytes} bytes, {backup.Transactions.Count} raw packets)");
+        Console.WriteLine($"  device     : {id.Product}, firmware {id.Firmware}{(id.BuildTimestamp.Length > 0 ? ", build " + id.BuildTimestamp : string.Empty)}");
+        Console.WriteLine($"  lighting   : main {light.Main.Modes.Count} mode(s) maxSpeed={light.Main.MaxSpeed} maxBrightness={light.Main.MaxBrightness} config={(light.Main.ConfigReceived ? "yes" : "no")}; " +
+                          $"side {light.Side.Modes.Count} mode(s) config={(light.Side.ConfigReceived ? "yes" : "no")}");
+        Console.WriteLine($"  customLight: {string.Join(", ", light.CustomLight.Layers.Select(l => $"L{l.Layer} {l.PageCount} page(s) {(l.Complete ? "complete" : "incomplete")}"))}");
+        Console.WriteLine($"  keymap     : default {keymap.Default.PageCount} page(s) / {keymap.Default.Keys.Count} keys, " +
+                          $"fn {keymap.Fn.PageCount} page(s) / {keymap.Fn.Keys.Count} keys, fn-editable {keymap.FnEditable.Keys.Count} key(s)");
+        Console.WriteLine($"  macros     : {assignedMacros} assigned of {backup.Macros.Count} slot(s)");
+        Console.WriteLine($"  advanced   : {backup.AdvancedKeys.Entries.Count} entr(y/ies) over {backup.AdvancedKeys.PageCount} page(s)");
+        Console.WriteLine($"  socd       : {backup.Socd.Configs.Count} config(s), power={(backup.Socd.Power is null ? "n/a" : backup.Socd.Power.Power ? "on" : "off")}");
+        Console.WriteLine($"  axis       : {backup.Axis.Entries.Count} key(s) over {backup.Axis.PageCount} page(s)");
+        Console.WriteLine($"  deadband   : {backup.DeadBand.Entries.Count} key(s) over {backup.DeadBand.PageCount} page(s)");
+        Console.WriteLine($"  triggers   : {backup.Triggers.KeyCount} key(s) read, {backup.Triggers.FailedCount} failed" +
+                          $"{(backup.Triggers.AbortedEarly ? " (aborted early)" : string.Empty)}, config={(backup.Triggers.Config is null ? "no" : "yes")}");
+        Console.WriteLine($"  settings   : poll rate {(backup.Settings.PollRateHz is null ? "n/a" : backup.Settings.PollRateHz + " Hz")}, " +
+                          $"sleep timer {(backup.Settings.SleepTimer is null ? "n/a" : backup.Settings.SleepTimer.SleepSeconds + "s/" + backup.Settings.SleepTimer.StandbySeconds + "s")}, " +
+                          $"locks [{FormatLocks(backup.Settings.Locks)}]");
+    }
+
+    private static string FormatLocks(LockFlagsBackup locks)
+    {
+        var enabled = new List<string>();
+        if (locks.LockWin) enabled.Add("win");
+        if (locks.LockShiftTab) enabled.Add("shift+tab");
+        if (locks.LockAltF4) enabled.Add("alt+f4");
+        if (locks.LockAltTab) enabled.Add("alt+tab");
+        if (locks.SuperPerformanceMode) enabled.Add("super-performance");
+        if (locks.Is6KeyMode) enabled.Add("6-key");
+        return enabled.Count == 0 ? "none" : string.Join(", ", enabled);
+    }
+
     private static HidDeviceInfo? FindTarget(Options options)
     {
         string? path = options.Get("path");
@@ -226,6 +303,11 @@ internal static class Program
 
               cidoo dump [--path <device-path>] [--vid 2E3C] [--pid C368]
                   Print raw TX/RX hex for handshake, product info and serial number.
+
+              cidoo backup [--out <file.json>] [--no-triggers] [--no-trace] [--path <device-path>]
+                  Read the full configuration (read-only) into a JSON backup.
+                  Default output: cidoo-c80-backup-<timestamp>.json in the current directory.
+                  --no-triggers skips the 132 per-key trigger reads; --no-trace omits raw packets.
             """);
     }
 

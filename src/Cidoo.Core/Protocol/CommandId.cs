@@ -19,7 +19,9 @@ public enum CommandId : byte
     MacroData = 0x19,
     KeyEvent = 0x20,
     Magnetic = 0x21,
+    AdvancedKeySet = 0x22,
     PrcsData = 0x24,
     SwitchTypeSet = 0x25,
+    DeadBand = 0x26,
     DotMatrixScreen = 0x2A,
 }

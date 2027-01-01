@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Cidoo.Core.Protocol;
 using Cidoo.Core.Session;
 using Cidoo.Core.Transport;
@@ -210,6 +211,128 @@ public class DeviceSessionTests
         Assert.False(trace[1].Outgoing);
         Assert.Equal((byte)CommandId.Handshake, trace[0].Packet[0]);
         Assert.Equal((byte)CommandId.Handshake, trace[1].Packet[0]);
+    }
+
+    private static byte[] LayoutPage(int page)
+    {
+        byte[] packet = Packet.Create(CommandId.KeyMap);
+        packet[1] = 0x80;
+        packet[3] = (byte)page;
+        return packet;
+    }
+
+    [Fact]
+    public async Task ExecuteCollectAsync_StopsAtLastPage()
+    {
+        FakeTransport? transport = null;
+        transport = new FakeTransport(request =>
+        {
+            if (request[0] != (byte)CommandId.KeyMap)
+                return null;
+            transport!.QueuedResponses.Enqueue(LayoutPage(1));
+            transport.QueuedResponses.Enqueue(LayoutPage(2));
+            return LayoutPage(0);
+        });
+        await using var session = new DeviceSession(transport, FastOptions);
+        await session.ConnectAsync();
+
+        IReadOnlyList<byte[]> pages = await session.ExecuteCollectAsync(
+            new CommandRequest { Name = "keymap", Packets = new[] { Packet.Create(CommandId.KeyMap) } },
+            isLastPacket: p => ((p[2] << 8) | p[3]) == 2,
+            idleTimeoutMs: 100);
+
+        Assert.Equal(3, pages.Count);
+        Assert.Equal(new[] { 0, 1, 2 }, pages.Select(p => (p[2] << 8) | p[3]));
+        Assert.Single(transport.Written);
+    }
+
+    [Fact]
+    public async Task ExecuteCollectAsync_CompletesAfterIdleTimeout()
+    {
+        var transport = new FakeTransport(request => request[0] == (byte)CommandId.KeyMap ? LayoutPage(0) : null);
+        await using var session = new DeviceSession(transport, FastOptions);
+        await session.ConnectAsync();
+
+        var stopwatch = Stopwatch.StartNew();
+        IReadOnlyList<byte[]> pages = await session.ExecuteCollectAsync(
+            new CommandRequest { Name = "keymap", Packets = new[] { Packet.Create(CommandId.KeyMap) } },
+            isLastPacket: p => ((p[2] << 8) | p[3]) == 9,
+            idleTimeoutMs: 80);
+        stopwatch.Stop();
+
+        Assert.Single(pages);
+        Assert.True(stopwatch.ElapsedMilliseconds >= 60, $"completed too early: {stopwatch.ElapsedMilliseconds} ms");
+        Assert.Single(transport.Written);
+    }
+
+    [Fact]
+    public async Task ExecuteCollectAsync_IgnoresUnmatchedPackets()
+    {
+        FakeTransport? transport = null;
+        transport = new FakeTransport(request =>
+        {
+            if (request[0] != (byte)CommandId.KeyMap)
+                return null;
+            transport!.QueuedResponses.Enqueue(Packet.Create(CommandId.KeyEvent)); // foreign command
+            transport.QueuedResponses.Enqueue(LayoutPage(1));
+            transport.QueuedResponses.Enqueue(LayoutPage(2)); // last
+            return LayoutPage(0);
+        });
+        await using var session = new DeviceSession(transport, FastOptions);
+        await session.ConnectAsync();
+
+        IReadOnlyList<byte[]> pages = await session.ExecuteCollectAsync(
+            new CommandRequest { Name = "keymap", Packets = new[] { Packet.Create(CommandId.KeyMap) } },
+            isLastPacket: p => ((p[2] << 8) | p[3]) == 2,
+            idleTimeoutMs: 100);
+
+        Assert.Equal(new[] { 0, 1, 2 }, pages.Select(p => (p[2] << 8) | p[3]));
+    }
+
+    [Fact]
+    public async Task ExecuteCollectAsync_RetriesWhenNoPacketArrives()
+    {
+        int writes = 0;
+        var transport = new FakeTransport(_ => ++writes == 2 ? LayoutPage(0) : null);
+        await using var session = new DeviceSession(transport, FastOptions);
+        await session.ConnectAsync();
+
+        IReadOnlyList<byte[]> pages = await session.ExecuteCollectAsync(
+            new CommandRequest
+            {
+                Name = "keymap",
+                Packets = new[] { Packet.Create(CommandId.KeyMap) },
+                TimeoutMs = 100,
+                Retries = 1,
+            },
+            isLastPacket: _ => true,
+            idleTimeoutMs: 60);
+
+        Assert.Single(pages);
+        Assert.Equal(2, transport.Written.Count);
+    }
+
+    [Fact]
+    public async Task ExecuteCollectAsync_ThrowsTimeoutAfterRetriesExhausted()
+    {
+        var transport = new FakeTransport(_ => null);
+        await using var session = new DeviceSession(transport, FastOptions);
+        await session.ConnectAsync();
+
+        CommandTimeoutException error = await Assert.ThrowsAsync<CommandTimeoutException>(() =>
+            session.ExecuteCollectAsync(
+                new CommandRequest
+                {
+                    Name = "keymap",
+                    Packets = new[] { Packet.Create(CommandId.KeyMap) },
+                    TimeoutMs = 40,
+                    Retries = 1,
+                },
+                isLastPacket: _ => true,
+                idleTimeoutMs: 40));
+
+        Assert.Equal(2, error.Attempts);
+        Assert.Equal(2, transport.Written.Count);
     }
 
     private sealed class FakeTransport : IHidTransport
