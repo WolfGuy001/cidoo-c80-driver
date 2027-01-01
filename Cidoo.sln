@@ -11,6 +11,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Cidoo.Cli", "src\Cidoo.Cli\
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Cidoo.Core.Tests", "tests\Cidoo.Core.Tests\Cidoo.Core.Tests.csproj", "{0C459E36-FB17-4314-A15C-355D71C78D3E}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Cidoo.App", "src\Cidoo.App\Cidoo.App.csproj", "{8816C0EC-B0CD-4D3E-8A6C-5A340CE8C667}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -69,6 +71,18 @@ Global
 		{0C459E36-FB17-4314-A15C-355D71C78D3E}.Release|x64.Build.0 = Release|Any CPU
 		{0C459E36-FB17-4314-A15C-355D71C78D3E}.Release|x86.ActiveCfg = Release|Any CPU
 		{0C459E36-FB17-4314-A15C-355D71C78D3E}.Release|x86.Build.0 = Release|Any CPU
+		{8816C0EC-B0CD-4D3E-8A6C-5A340CE8C667}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{8816C0EC-B0CD-4D3E-8A6C-5A340CE8C667}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{8816C0EC-B0CD-4D3E-8A6C-5A340CE8C667}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{8816C0EC-B0CD-4D3E-8A6C-5A340CE8C667}.Debug|x64.Build.0 = Debug|Any CPU
+		{8816C0EC-B0CD-4D3E-8A6C-5A340CE8C667}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{8816C0EC-B0CD-4D3E-8A6C-5A340CE8C667}.Debug|x86.Build.0 = Debug|Any CPU
+		{8816C0EC-B0CD-4D3E-8A6C-5A340CE8C667}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{8816C0EC-B0CD-4D3E-8A6C-5A340CE8C667}.Release|Any CPU.Build.0 = Release|Any CPU
+		{8816C0EC-B0CD-4D3E-8A6C-5A340CE8C667}.Release|x64.ActiveCfg = Release|Any CPU
+		{8816C0EC-B0CD-4D3E-8A6C-5A340CE8C667}.Release|x64.Build.0 = Release|Any CPU
+		{8816C0EC-B0CD-4D3E-8A6C-5A340CE8C667}.Release|x86.ActiveCfg = Release|Any CPU
+		{8816C0EC-B0CD-4D3E-8A6C-5A340CE8C667}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

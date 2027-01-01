@@ -1,0 +1,148 @@
+<UserControl x:Class="Cidoo.App.Views.MagneticView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <StackPanel>
+        <TextBlock Style="{StaticResource PageTitle}" Text="{Binding Title}" />
+        <TextBlock Style="{StaticResource PageSubtitle}" Text="{Binding Subtitle}" />
+
+        <!-- Triggers -->
+        <Border Style="{StaticResource Card}" Margin="0,16,0,0">
+            <StackPanel>
+                <TextBlock Style="{StaticResource SectionTitle}" Text="Actuation triggers" />
+                <TextBlock Style="{StaticResource Caption}" Margin="0,3,0,2" Text="{Binding TriggerConfigSummary}" />
+                <TextBlock Style="{StaticResource Caption}" Margin="0,0,0,12" Text="{Binding TriggerSummary}" />
+
+                <WrapPanel>
+                    <StackPanel Margin="0,0,10,8">
+                        <TextBlock Style="{StaticResource FieldLabel}" Text="Keys" />
+                        <ComboBox Style="{StaticResource InputCombo}" Width="170" ItemsSource="{Binding TriggerTargets}"
+                                  SelectedItem="{Binding SelectedTriggerTarget}" DisplayMemberPath="Label" />
+                    </StackPanel>
+                    <StackPanel Margin="0,0,10,8">
+                        <TextBlock Style="{StaticResource FieldLabel}" Text="Mode" />
+                        <TextBox Style="{StaticResource InputBox}" Width="55" Text="{Binding TriggerMode, UpdateSourceTrigger=PropertyChanged}" />
+                    </StackPanel>
+                    <StackPanel Margin="0,0,10,8">
+                        <TextBlock Style="{StaticResource FieldLabel}" Text="Travel (raw)" />
+                        <TextBox Style="{StaticResource InputBox}" Width="70" Text="{Binding TriggerTravel, UpdateSourceTrigger=PropertyChanged}" />
+                    </StackPanel>
+                    <StackPanel Margin="0,0,10,8">
+                        <TextBlock Style="{StaticResource FieldLabel}" Text="Interval 1" />
+                        <TextBox Style="{StaticResource InputBox}" Width="65" Text="{Binding TriggerInterval1, UpdateSourceTrigger=PropertyChanged}" />
+                    </StackPanel>
+                    <StackPanel Margin="0,0,10,8">
+                        <TextBlock Style="{StaticResource FieldLabel}" Text="Interval 2" />
+                        <TextBox Style="{StaticResource InputBox}" Width="65" Text="{Binding TriggerInterval2, UpdateSourceTrigger=PropertyChanged}" />
+                    </StackPanel>
+                </WrapPanel>
+
+                <TextBlock Style="{StaticResource Caption}" Margin="0,0,0,10"
+                           Text="Raw units from the trigger config (0.01 mm on the C80: travel 170 = 1.70 mm, range 0.10–3.40 mm). One packet is sent per group of keys with identical settings." />
+
+                <StackPanel Orientation="Horizontal">
+                    <Button Style="{StaticResource AccentButton}" Content="Apply to selected slots" Command="{Binding TriggerApplyCommand}" />
+                    <Button Style="{StaticResource SubtleButton}" Content="Reset all triggers" Command="{Binding TriggerResetCommand}" Margin="8,0,0,0" />
+                </StackPanel>
+            </StackPanel>
+        </Border>
+
+        <!-- Dead band -->
+        <Border Style="{StaticResource Card}" Margin="0,14,0,0">
+            <StackPanel>
+                <TextBlock Style="{StaticResource SectionTitle}" Text="Dead band" />
+                <TextBlock Style="{StaticResource Caption}" Margin="0,3,0,10" Text="{Binding DeadBandSummary}" />
+                <WrapPanel>
+                    <StackPanel Margin="0,0,10,8">
+                        <TextBlock Style="{StaticResource FieldLabel}" Text="Key" />
+                        <ComboBox Style="{StaticResource InputCombo}" Width="150" ItemsSource="{Binding KeyChoices}"
+                                  SelectedItem="{Binding DeadBandKey}" DisplayMemberPath="Name" />
+                    </StackPanel>
+                    <StackPanel Margin="0,0,10,8">
+                        <TextBlock Style="{StaticResource FieldLabel}" Text="Top" />
+                        <TextBox Style="{StaticResource InputBox}" Width="60" Text="{Binding DeadBandTop, UpdateSourceTrigger=PropertyChanged}" />
+                    </StackPanel>
+                    <StackPanel Margin="0,0,10,8">
+                        <TextBlock Style="{StaticResource FieldLabel}" Text="Bottom" />
+                        <TextBox Style="{StaticResource InputBox}" Width="60" Text="{Binding DeadBandBottom, UpdateSourceTrigger=PropertyChanged}" />
+                    </StackPanel>
+                </WrapPanel>
+                <StackPanel Orientation="Horizontal">
+                    <Button Style="{StaticResource AccentButton}" Content="Set dead band" Command="{Binding DeadBandSetCommand}" />
+                    <Button Style="{StaticResource SubtleButton}" Content="Reset dead band" Command="{Binding DeadBandResetCommand}" Margin="8,0,0,0" />
+                </StackPanel>
+            </StackPanel>
+        </Border>
+
+        <!-- Switch types -->
+        <Border Style="{StaticResource Card}" Margin="0,14,0,0">
+            <StackPanel>
+                <TextBlock Style="{StaticResource SectionTitle}" Text="Switch types" />
+                <TextBlock Style="{StaticResource Caption}" Margin="0,3,0,10" Text="{Binding AxisSummary}" />
+                <WrapPanel>
+                    <StackPanel Margin="0,0,10,8">
+                        <TextBlock Style="{StaticResource FieldLabel}" Text="Key" />
+                        <ComboBox Style="{StaticResource InputCombo}" Width="150" ItemsSource="{Binding KeyChoices}"
+                                  SelectedItem="{Binding AxisKey}" DisplayMemberPath="Name" />
+                    </StackPanel>
+                    <StackPanel Margin="0,0,10,8">
+                        <TextBlock Style="{StaticResource FieldLabel}" Text="Switch code" />
+                        <TextBox Style="{StaticResource InputBox}" Width="80" Text="{Binding AxisSwitch, UpdateSourceTrigger=PropertyChanged}" />
+                    </StackPanel>
+                </WrapPanel>
+                <TextBlock Style="{StaticResource Caption}" Margin="0,0,0,10"
+                           Text="Factory value is 0x13 for all keys. The firmware validates switch codes and may normalise an unknown value (e.g. 0x14 reads back as 0x07)." />
+                <Button Style="{StaticResource AccentButton}" Content="Apply switch type" Command="{Binding AxisApplyCommand}" HorizontalAlignment="Left" />
+            </StackPanel>
+        </Border>
+
+        <!-- SOCD -->
+        <Border Style="{StaticResource Card}" Margin="0,14,0,0">
+            <StackPanel>
+                <TextBlock Style="{StaticResource SectionTitle}" Text="SOCD" />
+                <TextBlock Style="{StaticResource Caption}" Margin="0,3,0,10" Text="{Binding SocdSummary}" />
+
+                <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+                    <ToggleButton Style="{StaticResource ToggleSwitch}" IsChecked="{Binding SocdPower}" VerticalAlignment="Center" />
+                    <TextBlock Style="{StaticResource Body}" Text="SOCD power" VerticalAlignment="Center" Margin="10,0,12,0" />
+                    <Button Style="{StaticResource SubtleButton}" Content="Apply power" Command="{Binding SocdPowerApplyCommand}" />
+                </StackPanel>
+
+                <Border Height="1" Background="{DynamicResource DividerBrush}" Margin="0,0,0,12" />
+
+                <TextBlock Style="{StaticResource Caption}" Margin="0,0,0,8"
+                           Text="Add or update a SOCD entry (index 0..19). Key 1 / Key 2 accept standard HID keys." />
+                <WrapPanel>
+                    <StackPanel Margin="0,0,10,8">
+                        <TextBlock Style="{StaticResource FieldLabel}" Text="Index" />
+                        <TextBox Style="{StaticResource InputBox}" Width="50" Text="{Binding SocdIndex, UpdateSourceTrigger=PropertyChanged}" />
+                    </StackPanel>
+                    <StackPanel Margin="0,0,10,8">
+                        <TextBlock Style="{StaticResource FieldLabel}" Text="State" />
+                        <TextBox Style="{StaticResource InputBox}" Width="50" Text="{Binding SocdState, UpdateSourceTrigger=PropertyChanged}" />
+                    </StackPanel>
+                    <StackPanel Margin="0,0,10,8">
+                        <TextBlock Style="{StaticResource FieldLabel}" Text="Model" />
+                        <TextBox Style="{StaticResource InputBox}" Width="50" Text="{Binding SocdModel, UpdateSourceTrigger=PropertyChanged}" />
+                    </StackPanel>
+                    <StackPanel Margin="0,0,10,8">
+                        <TextBlock Style="{StaticResource FieldLabel}" Text="Key 1" />
+                        <ComboBox Style="{StaticResource InputCombo}" Width="130" ItemsSource="{Binding KeyChoices}"
+                                  SelectedItem="{Binding SocdKey1}" DisplayMemberPath="Name" />
+                    </StackPanel>
+                    <StackPanel Margin="0,0,10,8">
+                        <TextBlock Style="{StaticResource FieldLabel}" Text="Key 2" />
+                        <ComboBox Style="{StaticResource InputCombo}" Width="130" ItemsSource="{Binding KeyChoices}"
+                                  SelectedItem="{Binding SocdKey2}" DisplayMemberPath="Name" />
+                    </StackPanel>
+                </WrapPanel>
+
+                <StackPanel Orientation="Horizontal">
+                    <Button Style="{StaticResource AccentButton}" Content="Save SOCD config" Command="{Binding SocdSaveConfigCommand}" />
+                    <Button Style="{StaticResource SubtleButton}" Content="Clear SOCD configs" Command="{Binding SocdClearCommand}" Margin="8,0,0,0" />
+                </StackPanel>
+            </StackPanel>
+        </Border>
+
+        <TextBlock Style="{StaticResource StatusText}" Text="{Binding StatusMessage}" />
+    </StackPanel>
+</UserControl>

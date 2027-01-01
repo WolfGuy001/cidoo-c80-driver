@@ -44,14 +44,22 @@ public class C80KeyLayoutTests
     [Fact]
     public void Keys_HaveUniqueIndicesAndNamesAndValidUsages()
     {
-        Assert.Equal(80, C80KeyLayout.Keys.Count);
-        Assert.Equal(80, C80KeyLayout.Keys.Select(k => k.Index).Distinct().Count());
-        Assert.Equal(80, C80KeyLayout.Keys.Select(k => k.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count());
+        Assert.Equal(82, C80KeyLayout.Keys.Count);
+        Assert.Equal(80, C80KeyLayout.BindableKeys.Count);
+        Assert.Equal(82, C80KeyLayout.Keys.Select(k => k.Index).Distinct().Count());
+        Assert.Equal(82, C80KeyLayout.Keys.Select(k => k.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count());
+        Assert.All(C80KeyLayout.Keys, k => Assert.InRange(k.Index, 0, C80KeyLayout.KeyCount - 1));
+        Assert.All(C80KeyLayout.BindableKeys, k => Assert.InRange(k.HidUsage, 0x04, 0xE7));
         Assert.All(C80KeyLayout.Keys, k =>
         {
-            Assert.InRange(k.Index, 0, C80KeyLayout.KeyCount - 1);
-            Assert.InRange(k.HidUsage, 0x04, 0xE7);
+            Assert.InRange(k.X, 0, C80KeyLayout.CanvasWidth);
+            Assert.InRange(k.Y, 0, C80KeyLayout.CanvasHeight);
+            Assert.True(k.Width > 0 && k.Height > 0);
+            Assert.True(k.X + k.Width <= C80KeyLayout.CanvasWidth);
+            Assert.True(k.Y + k.Height <= C80KeyLayout.CanvasHeight);
         });
+        Assert.Contains(C80KeyLayout.Keys, k => k.Index == C80KeyLayout.FnIndex && k.Name == "Fn" && k.HidUsage == -1);
+        Assert.Contains(C80KeyLayout.Keys, k => k.Index == C80KeyLayout.KnobIndex && k.Name == "Knob" && k.HidUsage == 0);
     }
 
     [Fact]
@@ -60,8 +68,11 @@ public class C80KeyLayoutTests
         Assert.True(C80KeyLayout.TryGetByIndex(68, out KeyLayoutEntry? a));
         Assert.Equal(3, a!.Row);
         Assert.Equal(2, a.Col);
+        Assert.Equal(81, a.X);
+        Assert.Equal(138.5, a.Y);
 
-        Assert.False(C80KeyLayout.TryGetByIndex(121, out _)); // Fn is exposed via GetName only
+        Assert.True(C80KeyLayout.TryGetByIndex(121, out KeyLayoutEntry? fn));
+        Assert.Equal("Fn", fn!.Name);
         Assert.False(C80KeyLayout.TryGetByIndex(17, out _));
         Assert.False(C80KeyLayout.TryGetByIndex(132, out _));
     }
