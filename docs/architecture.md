@@ -2,9 +2,9 @@
 
 [English](architecture.md) | [Русский](architecture.ru.md)
 
-Status: stack decided (C# / .NET 8, WPF, raw Win32 HID). Stages 1–4 (Core + Hid + CLI, full
-read-only configuration backup, lighting writes, keymap/settings writes) are implemented and
-verified on a real C80; macros start at stage 5, the WPF app is stage 7.
+Status: stack decided (C# / .NET 8, WPF, raw Win32 HID). Stages 1–5 (Core + Hid + CLI, full
+read-only configuration backup, lighting writes, keymap/settings writes, macro writes) are
+implemented and verified on a real C80; magnetic settings start at stage 6, the WPF app is stage 7.
 
 ## Principles
 
@@ -29,19 +29,19 @@ src/
     Session/             CommandRequest, SessionOptions, DeviceSession (single + paged reads)
     Backup/              ConfigReader, DeviceBackup model, BackupJson                [stage 2]
     Commands/            LightingService (stage 3), KeymapService + SettingsService + StoringWaiter
-                         (stage 4); macro / magnetic services                                  [stage 5+]
+                         (stage 4), MacroService (stage 5); magnetic services                   [stage 6+]
     Model/               C80KeyLayout (82 physical keys -> 132 slots) + profile models       [stage 4+]
-    Profiles/            JSON profile export/import + restore logic                          [stage 5+]
+    Profiles/            JSON profile export/import + restore logic                          [stage 6+]
   Cidoo.Hid/             net8.0-windows                                       [implemented, stage 1]
     HidDeviceEnumerator  SetupAPI enumeration, usage page/usage filter, metadata via access=0
     HidDevice            CreateFile + overlapped ReadFile loop + overlapped WriteFile
     Native/              P/Invoke declarations
     HotplugWatcher.cs    Device arrival/removal notification                  [stage 7 / later]
-  Cidoo.Cli/             net8.0-windows, cidoo.exe                            [implemented, stages 1-4]
-    probe | info | dump | backup | light | keys | settings
+  Cidoo.Cli/             net8.0-windows, cidoo.exe                            [implemented, stages 1-5]
+    probe | info | dump | backup | light | keys | settings | macros
   Cidoo.App/             net8.0-windows WPF (MVVM)                            [stage 7]
 tests/
-  Cidoo.Core.Tests/      xUnit: live-capture golden packets, session, parsers, services, JSON [127 tests]
+  Cidoo.Core.Tests/      xUnit: live-capture golden packets, session, parsers, services, JSON [142 tests]
 ```
 
 ### Data flow
@@ -95,6 +95,10 @@ Implemented details (stage 1):
   timer (unverified on USB) and poll rate (`0x21` sub `0x09`); the CLI verifies flags via a fresh
   handshake and poll rate via its read command. `C80KeyLayout` provides physical key names and
   standard HID usages for `--key NAME`.
+- Macro writes (stage 5): `MacroService` reads slots (5 pages) and writes a 256-byte slot image as
+  5 pages (`0x19 [1]=slot`, ACK on `0x19 [1]=slot` per page with fire-and-forget fallback), clears
+  with `delMacroValue` + zeroed image. Binding a macro to a key is a regular keymap slot
+  (`code1=0x10`, `hidCode` = physical key usage, `code3` = macro slot) written via `KeymapService`.
 
 ## Safety rules
 
@@ -127,7 +131,7 @@ Fluent Design **in the style of Wintoys**, not a clone of its layout or assets:
 | 2 | Read full config (lighting, keymap, macros, settings) into a backup | Backup round-trips; changes after a manual edit are captured | **done** — `cidoo backup`, 1.9 s, 448 packets, 75 tests |
 | 3 | Lighting writes (effects, per-key) | Change lighting from CLI, observe on device, persists after replug | **done (read-back)** — `cidoo light set`, `cidoo light perkey set`; 83 tests; original state restored. Replug persistence to be confirmed by hand |
 | 4 | Keymap / Fn / settings writes | Remap a key, press it, verify; restore from backup | **done (read-back)** — `cidoo keys set/clear`, `cidoo settings set`; slot A→B (default) and S→C (Fn), lockWin 1→0→1, poll rate 8→4→8; original state restored; 127 tests |
-| 5 | Macros | Record and play a macro on hardware | planned |
+| 5 | Macros | Record and play a macro on hardware | **done (read-back)** — `cidoo macros set/bind/clear`; slot 0 with 2 steps written and read back, bound to key slot 68, unbound and cleared; 142 tests. Physical key-press playback left to manual check |
 | 6 | Magnetic settings (dead band, rapid trigger, SOCD, calibration, poll rate, gamepad) | Read-modify-write round-trip + observable effect | planned |
 | 7 | WPF app | Manual use on the C80; works with network disabled | planned |
 

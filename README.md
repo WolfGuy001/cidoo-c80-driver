@@ -5,10 +5,10 @@
 An offline, native Windows control app for the **CIDOO C80** keyboard — a replacement for the
 vendor's browser-only WebHID configurator (`cidoo.illumipc.com`).
 
-> **Status:** stages 1–4 done — protocol core, raw Win32 HID transport, diagnostic CLI, full
-> read-only configuration backup, lighting writes and keymap/settings writes are implemented and
-> verified on a real C80 over USB (127 unit tests pass). Macros, magnetic settings and the WPF
-> app come next.
+> **Status:** stages 1–5 done — protocol core, raw Win32 HID transport, diagnostic CLI, full
+> read-only configuration backup, lighting writes, keymap/settings writes and macro writes are
+> implemented and verified on a real C80 over USB (142 unit tests pass). Magnetic settings and
+> the WPF app come next.
 
 The keyboard is a standard USB HID device. Its vendor configurator is a web page that talks to the
 keyboard through WebHID, and the protocol is plain binary reports. Nothing in the device requires
@@ -67,9 +67,9 @@ vendor web app (not native, still depends on WebHID quirks and the obfuscated ve
 
 ```
 src/
-  Cidoo.Core/            net8.0 — protocol codecs, DeviceSession, Lighting/Keymap/Settings services, backup
+  Cidoo.Core/            net8.0 — protocol codecs, DeviceSession, Lighting/Keymap/Settings/Macro services, backup
   Cidoo.Hid/             net8.0-windows — Win32 HID transport (SetupAPI + overlapped I/O)
-  Cidoo.Cli/             net8.0-windows — cidoo.exe: probe | info | dump | backup | light | keys | settings
+  Cidoo.Cli/             net8.0-windows — cidoo.exe: probe | info | dump | backup | light | keys | settings | macros
   Cidoo.App/             WPF app (stage 7, not created yet)
 tests/
   Cidoo.Core.Tests/      xUnit tests (live-capture golden packets, session behaviour, backup JSON)
@@ -101,6 +101,7 @@ dotnet run --project src/Cidoo.Cli -- backup
 dotnet run --project src/Cidoo.Cli -- light get
 dotnet run --project src/Cidoo.Cli -- keys get --layer default
 dotnet run --project src/Cidoo.Cli -- settings get
+dotnet run --project src/Cidoo.Cli -- macros get
 ```
 
 `cidoo info` on a connected C80:
@@ -203,6 +204,29 @@ cidoo settings set --sleep-seconds 300 --standby-seconds 60
 - Changing the poll rate makes the keyboard re-enumerate on USB for a moment; a new CLI invocation
   started immediately afterwards may not find it yet (retry after ~0.5 s).
 
+`cidoo macros` — macro slots (0x19):
+
+```
+cidoo macros get [--slot 0..9]
+cidoo macros set --slot 0 --steps "B:down:30,B:up:10"
+cidoo macros bind --slot 0 --layer default --index 68      # key slot 68 (A) runs macro slot 0
+cidoo macros clear --slot 0
+```
+
+- `--steps` is a comma-separated list of `KEY:down|up[:delay[:type]]`: KEY is a C80 key name or a raw
+  HID usage (`0xNN`), delay (0..65535 ms) is stored in that step's 16-bit delay field, type is
+  0..15 (default 0 = keyboard key). Up to 62 steps per macro.
+- `macros set` writes the whole 256-byte slot image as 5 pages ([1] = slot number, [4] = 58/24
+  bytes); the C80 ACKs every page with `0x19 [1]=slot`, and the CLI verifies the read-back.
+- `macros bind` writes the keymap slot (`code1=0x10`, `hidCode` = physical key's HID usage,
+  `code3` = macro slot) with the usual 10-page ACK + storing wait + read-back. `macros clear`
+  sends `delMacroValue` (`0x19 [1]=0x03 [4]=slot`) and rewrites the slot with zeroes; key bindings
+  are not removed automatically — use `keys clear`.
+- Note: the vendor editor fills step `i`'s delay with step `i+1`'s delay when writing; this CLI
+  stores each step's delay as given (round-trip identity). The firmware meaning of the delay field
+  and the physical playback of a bound macro were verified only by read-back, not by an automated
+  key-press test.
+
 ## Roadmap
 
 - [x] **1. Core + CLI**: HID enumeration, session queue with matching/retries, handshake, product
@@ -214,7 +238,8 @@ cidoo settings set --sleep-seconds 300 --standby-seconds 60
 - [x] **4. Keys & settings**: remapping (`0x18`, default and Fn layers with storing-flag wait), lock
   flags (`0x14`), poll rate (`0x21` sub `0x09`), sleep timer write (unverified over USB) — verified
   by read-back on the C80.
-- [ ] **5. Macros** (`0x19`).
+- [x] **5. Macros**: macro slots read/write (`0x19`, 5 pages ACKed), binding to keys via keymap
+  `code1=0x10`, clear with `delMacroValue` + zero image — verified by read-back on the C80.
 - [ ] **6. Magnetic switches**: actuation/dead band, rapid trigger, SOCD, any-key calibration, poll
   rate, gamepad mode — gated by the handshake capability flags.
 - [ ] **7. WPF app**: Wintoys-inspired Fluent UI, device status, lighting editor, keymap editor,

@@ -456,6 +456,45 @@ read : [0] = 0x21, [4] = 0x01, [5] = 0x09  -> rate code at packet[6]
   an already-open handle still read the new value, but a new process started immediately after the
   write may not find the device for a moment.
 
+### 3.16 Macro writes verified on the C80
+
+**Slot write — `0x19`, 5 pages, fire-and-forget with optional `macroWriteFinish` ACK.**
+
+```
+[0]    = 0x19
+[1]    = slot (0..9)              (read uses 0x80 + slot)
+[2..3] = page (big-endian, 0..4)
+[4]    = byte count: 58 for pages 0..3, 24 for page 4
+[5..]  = slot bytes of that page  (256 bytes total)
+```
+
+Slot image (256 bytes, see 3.13): `[0] = index | (isCopy ? 0x80 : 0)`, `[1] = type`,
+`[3] = steps * 4` (max 248 -> 62 steps), `[4..5] = count` (big-endian; vendor uses `count || 1`),
+steps start at offset 8, 4 bytes each: `keyCode` (HID usage of the step key), `flags`
+(`state << 4 | type`; state 1 = down, 0 = up; type 0 = keyboard key), `delay` (big-endian 16-bit).
+
+- ACK: the device answers a page with `0x19` whose second byte is the slot number (the vendor's
+  `macroWriteFinish` event, `packet[1] < 0x80`). The vendor app waits up to 100 ms for it per page
+  and stops waiting for the remaining pages after the first timeout.
+- Clear: vendor `delMacroValue` = `0x19 [1]=0x03 [4]=macro index`, followed by rewriting the slot
+  with a zeroed 256-byte image. A zero header (step length 0) is treated as an unused slot;
+  factory-empty slots read back as all `0xFF`.
+- Delay note: when writing, the vendor app fills step `i`'s delay field with the delay of step
+  `i + 1` (`steps[i+1].delay`), so its editor shifts delays by one step on a write/read round-trip.
+  Our implementation stores each step's delay value as given (round-trip identity); the exact
+  firmware meaning of the delay field (delay after vs. before the step) was not machine-verified.
+- Live: the C80 acknowledged every page of slot 0 (`device ack: yes`), steps
+  `B down delay 30, B up delay 10` read back identically (`index=0 type=0 steps=2 count=1
+  stepLen=8 isCopy=false`); `macros clear` wrote `delMacroValue` + zero slot and the slot read
+  back as unused.
+
+**Bind a macro to a key.** A macro key binding is a normal keymap slot with `code1 = 0x10`,
+`hidCode` = HID usage of the physical key being replaced (e.g. A = 0x04), `code3` = macro index
+(slot number), `code4 = 0x00`. It is written through the regular 10-page `0x18` layer write
+(ACK + storing wait). Live: binding slot 0 to key slot 68 (A) wrote
+`code1=0x10 hid=0x04 code3=0x00`, read-back matched on both layers; `keys clear` restored the slot
+to empty. Physical execution of a bound macro (pressing the key) is left to manual verification.
+
 ---
 
 ## 4. Command scheduling (what the vendor driver does) **[js]**
@@ -478,9 +517,13 @@ Our implementation reproduces this queue model, with explicit timeouts, cancella
 
 ## 5. Open questions (to pin during implementation)
 
-- Exact write payloads and save-to-flash semantics for macros (`0x19`), advanced keys (`0x22`),
-  SOCD (`0x24`), switch types (`0x25`), dead band (`0x26`) and trigger settings (`0x21`
-  sub-commands).
+- Exact write payloads and save-to-flash semantics for advanced keys (`0x22`), SOCD (`0x24`),
+  switch types (`0x25`), dead band (`0x26`) and trigger settings (`0x21` sub-commands).
+- Macro delay-field semantics (delay before vs. after a step) and physical execution of a bound
+  macro were verified only by read-back, not by pressing keys in an automated test.
+- Advanced keys / macro / special-key binding codes (`0x12`, `0x13`, `0x17`, `0x18`, `0x19`) are
+  documented from the app only; standard HID keys and macro bindings (`0x10`) were written to
+  hardware.
 - Whether lighting and keymap writes survive a physical replug without an explicit storing wait
   (the vendor app only polls the storing flag after keymap writes). The storing flag was never
   observed asserted on the tested C80.
@@ -505,3 +548,4 @@ Our implementation reproduces this queue model, with explicit timeouts, cancella
 | 2027-01-01 | `V3.22.00` | Full read-only configuration backup (`cidoo backup`, 1.9 s, ~450 packets): lighting lists and configs (main + side), custom light L0/L1 (8 pages each), keymap default/Fn (10 pages each), Fn editability, 10 macro slots, advanced keys, SOCD data/power, switch types, dead band, trigger config, 132 per-key trigger slots, poll rate — all decoded and round-tripped in JSON |
 | 2027-01-01 | `V3.22.00` | Lighting writes: main config (`0x07`) via `cidoo light set main` and per-key colours (`0x09`, L0, 8 pages ACKed) via `cidoo light perkey set`; read-back matched after every write; per-key write switched main mode to 10 automatically; original state (config + L0 colours) restored and verified; side config untouched |
 | 2027-01-01 | `V3.22.00` | Keymap and settings writes: default layer slot 68 (A) → B and Fn layer slot 69 (S) → C via `cidoo keys set` (10 pages ACKed per layer, storing flag polled, read-back matched), both cleared back to empty; lockWin toggled 1 → 0 → 1 with handshake verification; poll rate 8 → 4 → 8 with read-back verification; original state restored |
+| 2027-01-01 | `V3.22.00` | Macro writes: slot 0 with steps `B down delay 30, B up delay 10` via `cidoo macros set` (5 pages ACKed, read-back matched), bound to default key slot 68 (A) via `cidoo macros bind` (keymap read-back `code1=0x10 hid=0x04 code3=0x00`), unbound with `cidoo keys clear`, macro slot cleared with `cidoo macros clear` (delMacroValue + zero image, read-back unassigned); original state restored |
