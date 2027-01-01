@@ -1,0 +1,19 @@
+# Build output
+bin/
+obj/
+*.user
+*.suo
+.vs/
+.idea/
+.vscode/
+artifacts/
+publish/
+
+# Research artifacts: vendor app.js and derived dumps stay local only.
+# We do not redistribute vendor code.
+/research/
+/scratch/
+
+# OS junk
+Thumbs.db
+.DS_Store
