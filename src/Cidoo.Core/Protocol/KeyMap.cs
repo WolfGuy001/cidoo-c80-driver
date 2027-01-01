@@ -86,6 +86,90 @@ public static class KeyMapParser
     }
 }
 
+/// <summary>Builders for keymap layer reads (0x18) and writes (10 pages of 56/24 bytes).</summary>
+public static class KeyMapPackets
+{
+    public const int KeyCount = 132;
+    public const int LayerDataSize = 0x210; // 528 = 132 keys * 4 bytes
+    public const int PageSize = 0x38;       // 56 = 14 keys * 4 bytes
+    public const int PageCount = 10;
+    public const byte DefaultWriteLayerByte = 0x00;
+    public const byte FnWriteLayerByte = 0x02;
+
+    public static byte[] CreateLayerReadRequest(bool fnLayer)
+    {
+        byte[] packet = Packet.Create(CommandId.KeyMap);
+        packet[1] = fnLayer ? KeyMapParser.FnLayerByte : KeyMapParser.DefaultLayerByte;
+        return packet;
+    }
+
+    /// <summary>Packs bindings into the 528-byte layer image (slot i at byte offset i * 4).</summary>
+    public static byte[] SerializeLayer(IReadOnlyList<KeyBinding> bindings)
+    {
+        ArgumentNullException.ThrowIfNull(bindings);
+        var data = new byte[LayerDataSize];
+        foreach (KeyBinding binding in bindings)
+        {
+            if (binding.Index < 0 || binding.Index >= KeyCount)
+                throw new ArgumentOutOfRangeException(nameof(bindings), $"Key index {binding.Index} is outside 0..{KeyCount - 1}.");
+            int offset = binding.Index * 4;
+            data[offset] = binding.Code1;
+            data[offset + 1] = binding.HidCode;
+            data[offset + 2] = binding.Code3;
+            data[offset + 3] = binding.Code4;
+        }
+        return data;
+    }
+
+    /// <summary>Unpacks the 528-byte layer image into 132 bindings ordered by key index.</summary>
+    public static KeyBinding[] ParseLayer(ReadOnlySpan<byte> layerData)
+    {
+        if (layerData.Length != LayerDataSize)
+            throw new ArgumentException($"Expected {LayerDataSize} bytes.", nameof(layerData));
+
+        var result = new KeyBinding[KeyCount];
+        for (int i = 0; i < KeyCount; i++)
+        {
+            int offset = i * 4;
+            result[i] = new KeyBinding
+            {
+                Index = i,
+                Code1 = layerData[offset],
+                HidCode = layerData[offset + 1],
+                Code3 = layerData[offset + 2],
+                Code4 = layerData[offset + 3],
+            };
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// 10 write pages: [0]=0x18, [1]=0x00 default / 0x02 Fn, [2..3]=page, [4]=byte count
+    /// (56 for pages 0..8, 24 for page 9), [5..]=layer bytes of that page.
+    /// </summary>
+    public static IReadOnlyList<byte[]> CreateLayerWritePackets(bool fnLayer, ReadOnlySpan<byte> layerData)
+    {
+        if (layerData.Length != LayerDataSize)
+            throw new ArgumentException($"Expected {LayerDataSize} bytes.", nameof(layerData));
+
+        byte writeLayer = fnLayer ? FnWriteLayerByte : DefaultWriteLayerByte;
+        var packets = new List<byte[]>(PageCount);
+        for (int page = 0; page < PageCount; page++)
+        {
+            byte[] packet = Packet.Create(CommandId.KeyMap);
+            packet[1] = writeLayer;
+            packet[2] = (byte)(page >> 8);
+            packet[3] = (byte)(page & 0xFF);
+            int offset = page * PageSize;
+            int count = Math.Max(0, Math.Min(PageSize, layerData.Length - offset));
+            packet[4] = (byte)count;
+            layerData.Slice(offset, count).CopyTo(packet.AsSpan(5));
+            packets.Add(packet);
+        }
+        return packets;
+    }
+}
+
 public static class CustomLightParser
 {
     public const int KeysPerPage = 18;

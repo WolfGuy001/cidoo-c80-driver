@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text;
 using Cidoo.Core.Backup;
 using Cidoo.Core.Commands;
+using Cidoo.Core.Model;
 using Cidoo.Core.Protocol;
 using Cidoo.Core.Session;
 using Cidoo.Hid;
@@ -47,6 +48,10 @@ internal static class Program
         string command = args[0].ToLowerInvariant();
         if (command == "light")
             return await LightAsync(args.Skip(1).ToArray()).ConfigureAwait(false);
+        if (command == "keys")
+            return await KeysAsync(args.Skip(1).ToArray()).ConfigureAwait(false);
+        if (command == "settings")
+            return await SettingsAsync(args.Skip(1).ToArray()).ConfigureAwait(false);
 
         var options = new Options(args.Skip(1));
 
@@ -594,6 +599,400 @@ internal static class Program
 
     private static string FormatColor(RgbColor color) => $"#{color.R:X2}{color.G:X2}{color.B:X2}";
 
+    private static async Task<int> KeysAsync(string[] args)
+    {
+        if (args.Length == 0 || args[0] is "-h" or "--help" or "help")
+        {
+            PrintKeysUsage();
+            return 0;
+        }
+
+        string action = args[0].ToLowerInvariant();
+        var options = new Options(args.Skip(1));
+        return action switch
+        {
+            "get" => await KeysGetAsync(options).ConfigureAwait(false),
+            "set" => await KeysSetAsync(options).ConfigureAwait(false),
+            "clear" => await KeysClearAsync(options).ConfigureAwait(false),
+            _ => throw new CliUsageException($"Unknown keys action '{args[0]}'."),
+        };
+    }
+
+    private static async Task<int> KeysGetAsync(Options options)
+    {
+        EnsureKnownOptions(options, "path", "vid", "pid", "layer", "all");
+        bool fnLayer = ParseFnLayer(options);
+        HidDeviceInfo? target = FindTarget(options);
+        if (target is null)
+        {
+            PrintTargetNotFound();
+            return 1;
+        }
+
+        await using var device = new HidDevice(target);
+        await using var session = new DeviceSession(device);
+        await session.ConnectAsync().ConfigureAwait(false);
+        var service = new KeymapService(session);
+        KeyLayerState state = await service.GetLayerAsync(fnLayer).ConfigureAwait(false);
+        KeyBinding[] bindings = state.GetBindings();
+        int bound = bindings.Count(b => !b.IsBlank);
+        Console.WriteLine($"{(fnLayer ? "Fn" : "Default")} layer: {state.PageCount} page(s){(state.Complete ? string.Empty : " (incomplete)")}, {bound} bound slot(s) of {KeyLayerState.KeyCount}");
+        bool any = false;
+        for (int i = 0; i < bindings.Length; i++)
+        {
+            if (!options.Has("all") && bindings[i].IsBlank)
+                continue;
+            Console.WriteLine($"  slot {i,3} ({C80KeyLayout.GetName(i),-8}): {DescribeBinding(bindings[i])}");
+            any = true;
+        }
+        if (!any)
+            Console.WriteLine("  (no overrides — all slots at firmware defaults)");
+        return 0;
+    }
+
+    private static async Task<int> KeysSetAsync(Options options)
+    {
+        EnsureKnownOptions(options, "path", "vid", "pid", "layer", "index", "key", "code1", "hid", "code3", "code4", "no-storing-wait");
+        bool fnLayer = ParseFnLayer(options);
+        int index = ParseRequiredKeyIndex(options);
+        bool hasKey = options.Has("key");
+        bool hasRaw = options.Names.Any(n => n is "code1" or "hid" or "code3" or "code4");
+        if (hasKey == hasRaw)
+            throw new CliUsageException("Pass either --key NAME or raw --code1/--hid/--code3/--code4 (not both, not none).");
+
+        KeyBinding binding;
+        if (hasKey)
+        {
+            string name = options.Get("key") ?? string.Empty;
+            if (!C80KeyLayout.TryResolveKey(name, out _, out int usage))
+                throw new CliUsageException($"Unknown key name '{name}'. Known names: {string.Join(", ", C80KeyLayout.Keys.Select(k => k.Name))}");
+            binding = new KeyBinding { Index = index, Code1 = 0x00, HidCode = (byte)usage, Code3 = 0x00, Code4 = 0x00 };
+        }
+        else
+        {
+            binding = new KeyBinding
+            {
+                Index = index,
+                Code1 = ParseByteValue(options.Get("code1") ?? "0", "--code1"),
+                HidCode = ParseByteValue(options.Get("hid") ?? "0", "--hid"),
+                Code3 = ParseByteValue(options.Get("code3") ?? "0", "--code3"),
+                Code4 = ParseByteValue(options.Get("code4") ?? "0", "--code4"),
+            };
+        }
+
+        HidDeviceInfo? target = FindTarget(options);
+        if (target is null)
+        {
+            PrintTargetNotFound();
+            return 1;
+        }
+
+        await using var device = new HidDevice(target);
+        await using var session = new DeviceSession(device);
+        await session.ConnectAsync().ConfigureAwait(false);
+        var service = new KeymapService(session);
+        KeyLayerState before = await service.GetLayerAsync(fnLayer).ConfigureAwait(false);
+        var updated = (byte[])before.Data.Clone();
+        int offset = index * 4;
+        updated[offset] = binding.Code1;
+        updated[offset + 1] = binding.HidCode;
+        updated[offset + 2] = binding.Code3;
+        updated[offset + 3] = binding.Code4;
+        return await WriteLayerAndVerifyAsync(service, fnLayer, before, updated, binding, options).ConfigureAwait(false);
+    }
+
+    private static async Task<int> KeysClearAsync(Options options)
+    {
+        EnsureKnownOptions(options, "path", "vid", "pid", "layer", "index", "no-storing-wait");
+        bool fnLayer = ParseFnLayer(options);
+        int index = ParseRequiredKeyIndex(options);
+        HidDeviceInfo? target = FindTarget(options);
+        if (target is null)
+        {
+            PrintTargetNotFound();
+            return 1;
+        }
+
+        await using var device = new HidDevice(target);
+        await using var session = new DeviceSession(device);
+        await session.ConnectAsync().ConfigureAwait(false);
+        var service = new KeymapService(session);
+        KeyLayerState before = await service.GetLayerAsync(fnLayer).ConfigureAwait(false);
+        var updated = (byte[])before.Data.Clone();
+        Array.Clear(updated, index * 4, 4);
+        var cleared = new KeyBinding { Index = index, Code1 = 0, HidCode = 0, Code3 = 0, Code4 = 0 };
+        return await WriteLayerAndVerifyAsync(service, fnLayer, before, updated, cleared, options).ConfigureAwait(false);
+    }
+
+    private static async Task<int> WriteLayerAndVerifyAsync(
+        KeymapService service, bool fnLayer, KeyLayerState before, byte[] updated, KeyBinding changed, Options options)
+    {
+        bool waitForStoring = !options.Has("no-storing-wait");
+        KeymapWriteResult result = await service.WriteLayerAsync(fnLayer, updated, waitForStoring).ConfigureAwait(false);
+        await Task.Delay(100).ConfigureAwait(false);
+        KeyLayerState after = await service.GetLayerAsync(fnLayer).ConfigureAwait(false);
+        bool verified = after.Data.SequenceEqual(updated);
+
+        Console.WriteLine($"{(fnLayer ? "Fn" : "Default")} layer: wrote {KeyMapPackets.PageCount} page(s) (layer byte 0x{(fnLayer ? 0x02 : 0x00):X2}), device ack: {(result.Acked ? "yes" : "no (fire-and-forget)")}");
+        if (result.Storing is { } storing)
+            Console.WriteLine($"  storing wait: flag seen: {(storing.FlagSeen ? "yes" : "no")}, timed out: {(storing.TimedOut ? "yes" : "no")}, waited {storing.WaitedMs} ms, probes {storing.Probes}");
+        else if (!waitForStoring)
+            Console.WriteLine("  storing wait: skipped (--no-storing-wait)");
+
+        KeyBinding[] beforeBindings = before.GetBindings();
+        KeyBinding[] afterBindings = after.GetBindings();
+        Console.WriteLine($"  slot {changed.Index,3} ({C80KeyLayout.GetName(changed.Index)}): {DescribeBinding(beforeBindings[changed.Index])}  ->  {DescribeBinding(changed)}");
+        Console.WriteLine($"  read-back: {after.PageCount} page(s), layer matches written data: {(verified ? "yes" : "no")}");
+        if (!verified)
+        {
+            KeyBinding[] expectedBindings = KeyMapPackets.ParseLayer(updated);
+            int shown = 0;
+            for (int i = 0; i < afterBindings.Length && shown < 8; i++)
+            {
+                if (!BindingBytesEqual(afterBindings[i], updated.AsSpan(i * 4, 4)))
+                {
+                    Console.WriteLine($"    diff slot {i}: expected {DescribeBinding(expectedBindings[i])}, read {DescribeBinding(afterBindings[i])}");
+                    shown++;
+                }
+            }
+        }
+        return verified ? 0 : 1;
+    }
+
+    private static bool BindingBytesEqual(KeyBinding binding, ReadOnlySpan<byte> bytes)
+    {
+        return binding.Code1 == bytes[0] && binding.HidCode == bytes[1] && binding.Code3 == bytes[2] && binding.Code4 == bytes[3];
+    }
+
+    private static string DescribeBinding(KeyBinding binding)
+    {
+        if (binding.IsBlank)
+            return "default (empty slot)";
+        if (binding.Code1 == 0 && binding.HidCode is >= 0x04 and <= 0xE7)
+        {
+            KeyLayoutEntry? named = C80KeyLayout.Keys.FirstOrDefault(e => e.HidUsage == binding.HidCode);
+            return named is not null ? $"HID 0x{binding.HidCode:X2} ({named.Name})" : $"HID 0x{binding.HidCode:X2}";
+        }
+        return $"code1=0x{binding.Code1:X2} hid=0x{binding.HidCode:X2} code3=0x{binding.Code3:X2} code4=0x{binding.Code4:X2}";
+    }
+
+    private static bool ParseFnLayer(Options options)
+    {
+        string value = (options.Get("layer") ?? "default").ToLowerInvariant();
+        return value switch
+        {
+            "default" => false,
+            "fn" => true,
+            _ => throw new CliUsageException("--layer expects 'default' or 'fn'."),
+        };
+    }
+
+    private static int ParseRequiredKeyIndex(Options options)
+    {
+        string? value = options.Get("index");
+        if (string.IsNullOrWhiteSpace(value))
+            throw new CliUsageException($"--index 0..{KeyLayerState.KeyCount - 1} is required.");
+        if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int index) && index >= 0 && index < KeyLayerState.KeyCount)
+            return index;
+        throw new CliUsageException($"--index expects a key index 0..{KeyLayerState.KeyCount - 1}, got '{value}'.");
+    }
+
+    private static void PrintKeysUsage()
+    {
+        Console.WriteLine(
+            """
+            cidoo keys - keymap layers (0x18)
+
+            Usage:
+              cidoo keys get [--layer default|fn] [--all] [--path <device-path>]
+                  Show bound slots (default: only non-empty overrides; --all shows all 132 slots).
+
+              cidoo keys set --layer default|fn --index N --key NAME [--no-storing-wait]
+              cidoo keys set --layer default|fn --index N --code1 X --hid Y [--code3 Z] [--code4 W] [--no-storing-wait]
+                  Read-modify-write one slot: full 528-byte layer, 10 pages with ACK, storing-flag wait,
+                  then read-back verification. --key uses C80 key names (A, Esc, F5, Space, ...).
+
+              cidoo keys clear --layer default|fn --index N [--no-storing-wait]
+                  Reset one slot to the firmware default (four zero bytes).
+            """);
+    }
+
+    private static async Task<int> SettingsAsync(string[] args)
+    {
+        if (args.Length == 0 || args[0] is "-h" or "--help" or "help")
+        {
+            PrintSettingsUsage();
+            return 0;
+        }
+
+        string action = args[0].ToLowerInvariant();
+        var options = new Options(args.Skip(1));
+        return action switch
+        {
+            "get" => await SettingsGetAsync(options).ConfigureAwait(false),
+            "set" => await SettingsSetAsync(options).ConfigureAwait(false),
+            _ => throw new CliUsageException($"Unknown settings action '{args[0]}'."),
+        };
+    }
+
+    private static async Task<int> SettingsGetAsync(Options options)
+    {
+        EnsureKnownOptions(options, "path", "vid", "pid");
+        HidDeviceInfo? target = FindTarget(options);
+        if (target is null)
+        {
+            PrintTargetNotFound();
+            return 1;
+        }
+
+        await using var device = new HidDevice(target);
+        await using var session = new DeviceSession(device);
+        await session.ConnectAsync().ConfigureAwait(false);
+        var settings = new SettingsService(session);
+
+        DeviceStatus status = await session.GetDeviceStatusAsync().ConfigureAwait(false);
+        LockFlags flags = SettingsService.LockFlagsFromCapabilities(status.Capabilities);
+        PollRateInfo poll = await settings.GetPollRateAsync().ConfigureAwait(false);
+        SleepTimerInfo? timer = await settings.GetSleepTimerAsync().ConfigureAwait(false);
+
+        Console.WriteLine("Device settings:");
+        Console.WriteLine($"  locks      : {FormatLockFlags(flags)}");
+        Console.WriteLine($"  poll rate  : {poll.FrequencyHz} Hz (code {poll.Rate})");
+        Console.WriteLine($"  sleep timer: {(timer is null ? "n/a on this transport" : $"{timer.SleepSeconds}s sleep / {timer.StandbySeconds}s standby")}");
+        return 0;
+    }
+
+    private static async Task<int> SettingsSetAsync(Options options)
+    {
+        EnsureKnownOptions(options, "path", "vid", "pid", "lock-win", "lock-shift-tab", "lock-alt-f4", "lock-alt-tab",
+            "six-key", "super-performance", "poll-rate", "sleep-seconds", "standby-seconds");
+        bool changesFlags = options.Names.Any(n => n is "lock-win" or "lock-shift-tab" or "lock-alt-f4" or "lock-alt-tab" or "six-key" or "super-performance");
+        bool changePoll = options.Has("poll-rate");
+        bool changeSleep = options.Has("sleep-seconds") || options.Has("standby-seconds");
+        if (!changesFlags && !changePoll && !changeSleep)
+            throw new CliUsageException("Nothing to change. Pass e.g. --lock-win 1, --poll-rate 4, --sleep-seconds 300, --standby-seconds 60.");
+
+        HidDeviceInfo? target = FindTarget(options);
+        if (target is null)
+        {
+            PrintTargetNotFound();
+            return 1;
+        }
+
+        await using var device = new HidDevice(target);
+        await using var session = new DeviceSession(device);
+        await session.ConnectAsync().ConfigureAwait(false);
+        var settings = new SettingsService(session);
+        int exitCode = 0;
+
+        if (changesFlags)
+        {
+            DeviceStatus status = await session.GetDeviceStatusAsync().ConfigureAwait(false);
+            LockFlags before = SettingsService.LockFlagsFromCapabilities(status.Capabilities);
+            LockFlags updated = before with
+            {
+                LockWin = ApplyBoolOption(options, "lock-win", before.LockWin),
+                LockShiftTab = ApplyBoolOption(options, "lock-shift-tab", before.LockShiftTab),
+                LockAltF4 = ApplyBoolOption(options, "lock-alt-f4", before.LockAltF4),
+                LockAltTab = ApplyBoolOption(options, "lock-alt-tab", before.LockAltTab),
+                Is6Key = ApplyBoolOption(options, "six-key", before.Is6Key),
+                SuperPerformance = ApplyBoolOption(options, "super-performance", before.SuperPerformance),
+            };
+            await settings.SetLockFlagsAsync(updated).ConfigureAwait(false);
+            await Task.Delay(120).ConfigureAwait(false);
+            DeviceStatus afterStatus = await session.GetDeviceStatusAsync().ConfigureAwait(false);
+            LockFlags readBack = SettingsService.LockFlagsFromCapabilities(afterStatus.Capabilities);
+            bool verified = readBack == updated;
+            Console.WriteLine("Lock flags updated:");
+            Console.WriteLine($"  before : {FormatLockFlags(before)}");
+            Console.WriteLine($"  sent   : {FormatLockFlags(updated)}");
+            Console.WriteLine($"  read   : {FormatLockFlags(readBack)}");
+            Console.WriteLine(verified ? "  verified: handshake flags match written values." : "  warning: handshake flags differ from written values.");
+            if (!verified)
+                exitCode = 1;
+        }
+
+        if (changePoll)
+        {
+            byte rate = ParseByteValue(options.Get("poll-rate") ?? string.Empty, "--poll-rate");
+            if (rate is not (1 or 2 or 4 or 8))
+                throw new CliUsageException("--poll-rate expects 1, 2, 4 or 8 (kHz).");
+            PollRateInfo before = await settings.GetPollRateAsync().ConfigureAwait(false);
+            await settings.SetPollRateAsync(rate).ConfigureAwait(false);
+            await Task.Delay(120).ConfigureAwait(false);
+            PollRateInfo after = await settings.GetPollRateAsync().ConfigureAwait(false);
+            bool verified = after.Rate == rate;
+            Console.WriteLine($"Poll rate: before {before.FrequencyHz} Hz (code {before.Rate}) -> sent code {rate} ({rate * 1000} Hz) -> read {after.FrequencyHz} Hz (code {after.Rate}); verified: {(verified ? "yes" : "no")}");
+            if (!verified)
+                exitCode = 1;
+        }
+
+        if (changeSleep)
+        {
+            int sleep = options.Get("sleep-seconds") is { } s ? ParseIntRange(s, "--sleep-seconds", 0, 65535) : 0;
+            int standby = options.Get("standby-seconds") is { } st ? ParseIntRange(st, "--standby-seconds", 0, 65535) : 0;
+            await settings.SetSleepTimerAsync(sleep, standby).ConfigureAwait(false);
+            await Task.Delay(80).ConfigureAwait(false);
+            SleepTimerInfo? readBack = await settings.GetSleepTimerAsync().ConfigureAwait(false);
+            if (readBack is null)
+            {
+                Console.WriteLine($"Sleep timer: sent sleep={sleep}s standby={standby}s; read-back is not available on this transport (USB on the C80) — unverified.");
+            }
+            else
+            {
+                bool verified = readBack.SleepSeconds == sleep && readBack.StandbySeconds == standby;
+                Console.WriteLine($"Sleep timer: sent sleep={sleep}s standby={standby}s; read back sleep={readBack.SleepSeconds}s standby={readBack.StandbySeconds}s; verified: {(verified ? "yes" : "no")}");
+                if (!verified)
+                    exitCode = 1;
+            }
+        }
+
+        return exitCode;
+    }
+
+    private static bool ApplyBoolOption(Options options, string name, bool current)
+    {
+        if (!options.Has(name) || options.Get(name) is not { } value)
+            return current;
+        return value.Trim().ToLowerInvariant() switch
+        {
+            "1" or "true" or "on" or "yes" => true,
+            "0" or "false" or "off" or "no" => false,
+            _ => throw new CliUsageException($"--{name} expects 0 or 1, got '{value}'."),
+        };
+    }
+
+    private static int ParseIntRange(string value, string optionName, int min, int max)
+    {
+        if (int.TryParse(value.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int result) && result >= min && result <= max)
+            return result;
+        throw new CliUsageException($"{optionName} expects an integer {min}..{max}, got '{value}'.");
+    }
+
+    private static string FormatLockFlags(LockFlags flags) =>
+        $"lockWin={B(flags.LockWin)} lockShiftTab={B(flags.LockShiftTab)} lockAltF4={B(flags.LockAltF4)} lockAltTab={B(flags.LockAltTab)} superPerformance={B(flags.SuperPerformance)} is6Key={B(flags.Is6Key)}";
+
+    private static int B(bool value) => value ? 1 : 0;
+
+    private static void PrintSettingsUsage()
+    {
+        Console.WriteLine(
+            """
+            cidoo settings - device settings (locks, poll rate, sleep timer)
+
+            Usage:
+              cidoo settings get [--path <device-path>]
+                  Show lock flags (from the handshake), poll rate and sleep timer.
+
+              cidoo settings set [--lock-win 0|1] [--lock-shift-tab 0|1] [--lock-alt-f4 0|1] [--lock-alt-tab 0|1]
+                                 [--six-key 0|1] [--super-performance 0|1] [--poll-rate 1|2|4|8]
+                                 [--sleep-seconds N] [--standby-seconds N]
+                  Write only the passed settings and verify by reading back (lock flags via a fresh
+                  handshake, poll rate via its read command). Sleep timer read-back is not available
+                  over USB on the C80.
+            """);
+    }
+
     private static void PrintLightUsage()
     {
         Console.WriteLine(
@@ -641,6 +1040,12 @@ internal static class Program
 
               cidoo light ... (run 'cidoo light --help')
                   Read or write lighting: main/side effect config and custom per-key colours.
+
+              cidoo keys ... (run 'cidoo keys --help')
+                  Read or write keymap layers: get / set / clear a slot (with storing-flag wait).
+
+              cidoo settings ... (run 'cidoo settings --help')
+                  Read or write lock flags, poll rate and sleep timer.
             """);
     }
 
