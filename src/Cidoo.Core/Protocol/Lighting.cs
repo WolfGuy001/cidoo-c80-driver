@@ -26,6 +26,87 @@ public sealed record LightModes
     public required byte MaxBrightness { get; init; }
 }
 
+/// <summary>Packet builders for lighting reads and writes (layouts verified on the C80).</summary>
+public static class LightingPackets
+{
+    public const int CustomLightKeyCount = 132;
+    public const int CustomLightPageSize = 54; // 18 keys * 3 bytes
+    public const int CustomLightPageCount = 8;
+
+    public static byte[] CreateModesRequest(bool side)
+    {
+        byte[] packet = Packet.Create(side ? CommandId.QuerySideLightModes : CommandId.QueryLightModes);
+        packet[1] = 0x00;
+        return packet;
+    }
+
+    public static byte[] CreateConfigReadRequest(bool side)
+    {
+        byte[] packet = Packet.Create(side ? CommandId.SideLightSet : CommandId.LightSet);
+        packet[1] = 0x01;
+        return packet;
+    }
+
+    /// <summary>0x07/0x08 with [1]=0, [4]=14 and the 13 config bytes at [5..17]. Fire-and-forget.</summary>
+    public static byte[] CreateConfigWritePacket(LightConfig config, bool side)
+    {
+        byte[] packet = Packet.Create(side ? CommandId.SideLightSet : CommandId.LightSet);
+        packet[1] = 0x00;
+        packet[4] = 0x0E;
+        packet[5] = config.Mode;
+        packet[6] = config.Brightness;
+        packet[7] = config.Speed;
+        packet[8] = config.Foreground.R;
+        packet[9] = config.Foreground.G;
+        packet[10] = config.Foreground.B;
+        packet[11] = config.Background.R;
+        packet[12] = config.Background.G;
+        packet[13] = config.Background.B;
+        packet[14] = config.Direction;
+        packet[15] = config.FullColor;
+        packet[16] = config.Power;
+        packet[17] = config.Timer;
+        return packet;
+    }
+
+    /// <summary>Read request for custom per-key colours: [1]=0x80 for L0, 0x81 for L1.</summary>
+    public static byte[] CreateCustomLightReadRequest(int layer)
+    {
+        if (layer is not (0 or 1))
+            throw new ArgumentOutOfRangeException(nameof(layer), "Layer must be 0 or 1.");
+        byte[] packet = Packet.Create(CommandId.CustomStaticLight);
+        packet[1] = layer == 0 ? (byte)0x80 : (byte)0x81;
+        return packet;
+    }
+
+    /// <summary>
+    /// Custom per-key colour writes: 8 pages, [1]=layer index (0/1), [2..3]=page, [4]=byte count
+    /// (54, last page 18), [5..]=RGB triples. 132 keys -> 396 bytes.
+    /// </summary>
+    public static IReadOnlyList<byte[]> CreateCustomLightWritePackets(int layer, ReadOnlySpan<byte> rgbBytes)
+    {
+        if (layer is not (0 or 1))
+            throw new ArgumentOutOfRangeException(nameof(layer), "Layer must be 0 or 1.");
+        if (rgbBytes.Length != CustomLightKeyCount * 3)
+            throw new ArgumentException($"Expected {CustomLightKeyCount * 3} RGB bytes.", nameof(rgbBytes));
+
+        var packets = new List<byte[]>(CustomLightPageCount);
+        for (int page = 0; page < CustomLightPageCount; page++)
+        {
+            byte[] packet = Packet.Create(CommandId.CustomStaticLight);
+            packet[1] = (byte)layer;
+            packet[2] = (byte)(page >> 8);
+            packet[3] = (byte)(page & 0xFF);
+            int offset = page * CustomLightPageSize;
+            int count = Math.Max(0, Math.Min(CustomLightPageSize, rgbBytes.Length - offset));
+            packet[4] = (byte)count;
+            rgbBytes.Slice(offset, count).CopyTo(packet.AsSpan(5));
+            packets.Add(packet);
+        }
+        return packets;
+    }
+}
+
 public static class LightingParser
 {
     /// <summary>
