@@ -5,10 +5,10 @@
 An offline, native Windows control app for the **CIDOO C80** keyboard — a replacement for the
 vendor's browser-only WebHID configurator (`cidoo.illumipc.com`).
 
-> **Status:** stages 1–3 done — protocol core, raw Win32 HID transport, diagnostic CLI, full
-> read-only configuration backup and lighting writes (effect config + per-key colours) are
-> implemented and verified on a real C80 over USB (83 unit tests pass). Keymap/settings/macros,
-> magnetic settings and the WPF app come next.
+> **Status:** stages 1–4 done — protocol core, raw Win32 HID transport, diagnostic CLI, full
+> read-only configuration backup, lighting writes and keymap/settings writes are implemented and
+> verified on a real C80 over USB (127 unit tests pass). Macros, magnetic settings and the WPF
+> app come next.
 
 The keyboard is a standard USB HID device. Its vendor configurator is a web page that talks to the
 keyboard through WebHID, and the protocol is plain binary reports. Nothing in the device requires
@@ -67,9 +67,9 @@ vendor web app (not native, still depends on WebHID quirks and the obfuscated ve
 
 ```
 src/
-  Cidoo.Core/            net8.0 — protocol codecs, DeviceSession, LightingService, backup reader
+  Cidoo.Core/            net8.0 — protocol codecs, DeviceSession, Lighting/Keymap/Settings services, backup
   Cidoo.Hid/             net8.0-windows — Win32 HID transport (SetupAPI + overlapped I/O)
-  Cidoo.Cli/             net8.0-windows — cidoo.exe: probe | info | dump | backup | light
+  Cidoo.Cli/             net8.0-windows — cidoo.exe: probe | info | dump | backup | light | keys | settings
   Cidoo.App/             WPF app (stage 7, not created yet)
 tests/
   Cidoo.Core.Tests/      xUnit tests (live-capture golden packets, session behaviour, backup JSON)
@@ -99,6 +99,8 @@ dotnet run --project src/Cidoo.Cli -- info
 dotnet run --project src/Cidoo.Cli -- dump
 dotnet run --project src/Cidoo.Cli -- backup
 dotnet run --project src/Cidoo.Cli -- light get
+dotnet run --project src/Cidoo.Cli -- keys get --layer default
+dotnet run --project src/Cidoo.Cli -- settings get
 ```
 
 `cidoo info` on a connected C80:
@@ -164,6 +166,43 @@ cidoo light perkey set --layer 0 --fill 202020
   automatically; the side-light config is not touched. Write `light set main --mode <old mode>`
   (e.g. `2`) to return to the previous effect.
 
+`cidoo keys` — keymap layers (each write is a read-modify-write of the full 528-byte layer, 10 pages
+with ACK, storing-flag wait, then read-back verification):
+
+```
+cidoo keys get [--layer default|fn] [--all]
+cidoo keys set --layer default --index 68 --key B          # slot 68 (A) now emits B
+cidoo keys set --layer fn --index 69 --key C               # Fn layer, slot 69 (S) -> C
+cidoo keys set --layer default --index 0 --code1 0 --hid 0x04 --code3 0 --code4 0
+cidoo keys clear --layer default --index 68                # back to firmware default (zeros)
+```
+
+- `--key NAME` accepts C80 key names (`A`..`Z`, `0`..`9`, `Esc`, `F1`..`F12`, `Space`, `Enter`,
+  `Backspace`, arrows, modifiers, punctuation; see `C80KeyLayout.Keys`). `--index 0..131` is the
+  device matrix slot. Standard HID keys write `code1=0x00, hid=HID usage`; vendor-specific codes can
+  be written with `--code1/--hid/--code3/--code4`.
+- A zero slot is a firmware default; non-zero slots are the overrides the device stores. C80
+  acknowledges every page; the storing flag (`isStoringData`) is polled every 60 ms (it never
+  asserted on the tested unit, so each write waits the 250 ms settle window; `--no-storing-wait`
+  skips it).
+
+`cidoo settings` — lock flags, poll rate, sleep timer:
+
+```
+cidoo settings get
+cidoo settings set --lock-win 0            # verify via fresh handshake, then: --lock-win 1
+cidoo settings set --poll-rate 4           # 1/2/4/8 kHz, verified by reading back
+cidoo settings set --sleep-seconds 300 --standby-seconds 60
+```
+
+- Lock flags (`--lock-win`, `--lock-shift-tab`, `--lock-alt-f4`, `--lock-alt-tab`, `--six-key`,
+  `--super-performance`) are written with `0x14` and verified by reading the handshake SupportData
+  again. `--super-performance` is not supported on the C80.
+- Sleep timer write uses the vendor packet layout (`0x14 [1]=0x01`), but the C80 does not report
+  sleep timers over USB, so the CLI reports it as unverified on this transport.
+- Changing the poll rate makes the keyboard re-enumerate on USB for a moment; a new CLI invocation
+  started immediately afterwards may not find it yet (retry after ~0.5 s).
+
 ## Roadmap
 
 - [x] **1. Core + CLI**: HID enumeration, session queue with matching/retries, handshake, product
@@ -172,8 +211,9 @@ cidoo light perkey set --layer 0 --fill 202020
   switch types, dead band, trigger settings, poll rate) into a JSON backup with raw packets.
 - [x] **3. Lighting**: effect config (`0x07`/`0x08`) and per-key RGB (`0x09`), read-back verified
   on the C80.
-- [ ] **4. Keys & settings**: remapping (`0x18`), Fn layer, Fn key state (`0x0E`), sleep timer and
-  flags (`0x14`).
+- [x] **4. Keys & settings**: remapping (`0x18`, default and Fn layers with storing-flag wait), lock
+  flags (`0x14`), poll rate (`0x21` sub `0x09`), sleep timer write (unverified over USB) — verified
+  by read-back on the C80.
 - [ ] **5. Macros** (`0x19`).
 - [ ] **6. Magnetic switches**: actuation/dead band, rapid trigger, SOCD, any-key calibration, poll
   rate, gamepad mode — gated by the handshake capability flags.

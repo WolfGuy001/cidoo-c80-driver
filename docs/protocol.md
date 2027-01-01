@@ -381,6 +381,81 @@ independently of the active mode.
 `isStoringData` flag after them). Read-back after every write is verified; persistence across a
 physical replug has not been machine-verified yet.
 
+### 3.15 Keymap and settings writes verified on the C80
+
+**Keymap layer write — `0x18`, 10 pages with ACK + storing wait.**
+
+```
+[0]    = 0x18
+[1]    = write layer: 0x00 default, 0x02 Fn   (read uses 0x80/0x82 instead!)
+[2..3] = page (big-endian, 0..9)
+[4]    = byte count: 56 for pages 0..8, 24 for page 9
+[5..]  = 14 keys x 4 bytes (code1, hidCode, code3, code4) for this page
+```
+
+- The full layer is 528 bytes (132 slots x 4). A zeroed slot means "firmware default"; non-zero
+  slots are overrides. The vendor app rebuilds the whole layer from its layout defaults + user
+  changes and sends all 10 pages; our CLI does read-modify-write on the raw 528-byte image instead.
+- ACK: the device answers each page with `0x18 [1]=0x00` (empty payload). The vendor matcher accepts
+  `packet[1] == 0x00 || packet[1] == written layer`; first-page ACK wait is 100 ms, and if it times
+  out the remaining pages are sent fire-and-forget (`forceStrict` + per-layer cache key).
+- Storing wait (vendor `_waitStoringDone`): after the pages, send handshake `0x01` (timeout 300 ms,
+  0 retries) and read `isStoringData` = `packet[0x16] & 0x02`, polling every 60 ms. If the flag
+  sets, wait until it clears or 2000 ms pass. If it was never seen on previous waits, wait a
+  250 ms settle window of clean polls; after one clean wait the settle window drops to 0 ms.
+- Live: both default and Fn layers were written, the C80 ACKed every page, the storing flag was
+  never asserted (clean first poll, ~250–280 ms settle, 5 probes), and read-back matched the whole
+  528-byte layer. Setting one slot (`slot 68 = HID 0x05`) and clearing it back to zero both verified.
+
+**Key codes.** A standard HID keyboard key is `code1 = 0x00`, `hidCode` = USB HID usage
+(0x04..0xE7; e.g. A = 0x04, B = 0x05, Esc = 0x29), `code3 = code4 = 0x00`. Vendor-specific `code1`
+values seen in the app: `0x01` Fn, `0x10` macro (`code3` = macro index), `0x12` special key
+(`hidCode`/`code3` swapped on the wire), `0x13` up to 3-key combo, `0x17` advanced key, `0x18`/`0x19`
+gamepad keys.
+
+**Key layout (for UI names/positions).** The device only returns slot data; the vendor app merges it
+with a per-product layout JSON (`config/keys/<product>.json`, e.g. `QK75EHEARGB.json` served by the
+site). It describes 82 physical keys on the 6 x 22 matrix: e.g. Esc = 0, F1 = 2, Del = 14, knob = 15,
+`` `~ `` = 22, Back = 36, Tab = 44, A = 68, Enter = 80, L-Shift = 88, Z = 90, Space = 116, L-Win =
+111, Fn = 121 (the only Fn-editable key per `0x0E`), arrows = 123–125. `Cidoo.Core.Model.C80KeyLayout`
+embeds the 80 keys that emit standard HID usages.
+
+**Lock flags — `0x14` sub-command `0x01`, fire-and-forget.**
+
+```
+[0] = 0x14, [4] = 0x01
+[0x0C] = lockWin        [0x0D] = lockShiftTab
+[0x0E] = lockAltF4      [0x0F] = lockAltTab
+[0x11] = superPerformance   [0x12] = is6Key
+```
+
+- Live: toggling `lockWin` 1 → 0 → 1 via `cidoo settings set --lock-win` and re-reading the
+  handshake showed the new values immediately (and back again). `superPerformance` is not
+  supported on the C80 (`isSupportSuperPerformance = false`); `is6Key` gating is `isAllAnd6KeySwitch`.
+
+**Sleep timer — `0x14` sub-command `0x01` write / `0x02` read, fire-and-forget.**
+
+```
+write: [0] = 0x14, [1] = 0x01, [8..9] = sleep seconds BE, [10..11] = standby seconds BE
+read : [0] = 0x14, [1] = 0x02  -> valid only if response [1] == 0x02
+```
+
+Over USB the C80 answers the read with an empty packet (`packet[1] = 0`), so the write could not be
+verified live (the vendor app only reads the sleep timer when `triMode` is 1 or 2). Packet layout is
+taken from the vendor app; treat the write as unverified on wired USB.
+
+**Poll rate — `0x21` sub-command `0x09` write, fire-and-forget.**
+
+```
+write: [0] = 0x21, [5] = 0x09, [6] = 0x01, [7] = rate code (1/2/4/8)
+read : [0] = 0x21, [4] = 0x01, [5] = 0x09  -> rate code at packet[6]
+```
+
+- Live: 8 (8000 Hz) → 4 (4000 Hz) → read-back 4000 Hz → 8 → read-back 8000 Hz.
+- After a poll-rate change the keyboard briefly disappears from USB enumeration (it re-enumerates);
+  an already-open handle still read the new value, but a new process started immediately after the
+  write may not find the device for a moment.
+
 ---
 
 ## 4. Command scheduling (what the vendor driver does) **[js]**
@@ -403,11 +478,17 @@ Our implementation reproduces this queue model, with explicit timeouts, cancella
 
 ## 5. Open questions (to pin during implementation)
 
-- Exact write payloads and save-to-flash semantics for keymap (`0x18`), macros (`0x19`), advanced
-  keys (`0x22`), SOCD (`0x24`), switch types (`0x25`), dead band (`0x26`) and trigger settings
-  (`0x21` sub-commands).
-- Whether lighting writes survive a physical replug without an explicit storing wait (the vendor
-  app only polls the storing flag after keymap writes).
+- Exact write payloads and save-to-flash semantics for macros (`0x19`), advanced keys (`0x22`),
+  SOCD (`0x24`), switch types (`0x25`), dead band (`0x26`) and trigger settings (`0x21`
+  sub-commands).
+- Whether lighting and keymap writes survive a physical replug without an explicit storing wait
+  (the vendor app only polls the storing flag after keymap writes). The storing flag was never
+  observed asserted on the tested C80.
+- Sleep timer write over USB is unverified (the C80 does not report sleep timers when wired);
+  verify in Bluetooth / 2.4 GHz mode.
+- Vendor-specific key codes (`0x01` Fn, `0x10` macro, `0x12` special, `0x13` combo, `0x17` advanced,
+  `0x18`/`0x19` gamepad) are documented from the app only; only standard HID keys (`code1 = 0x00`)
+  were written to hardware so far.
 - Whether commands differ in Bluetooth / 2.4 GHz modes (handshake `mode` byte `0x01` / `0x02`);
   sleep timer and preset-index query are expected to work there (untested — tested unit is wired USB).
 - Meaning of `packet[4] = 0x11` in the handshake response.
@@ -423,3 +504,4 @@ Our implementation reproduces this queue model, with explicit timeouts, cancella
 | 2027-01-01 | `V3.22.00` | USB enumeration, handshake `0x01`, product info `0x0D` (pages 0 and 1), serial `0x15` — via `cidoo info` / `cidoo dump` (raw Win32 HID, no third-party libraries) |
 | 2027-01-01 | `V3.22.00` | Full read-only configuration backup (`cidoo backup`, 1.9 s, ~450 packets): lighting lists and configs (main + side), custom light L0/L1 (8 pages each), keymap default/Fn (10 pages each), Fn editability, 10 macro slots, advanced keys, SOCD data/power, switch types, dead band, trigger config, 132 per-key trigger slots, poll rate — all decoded and round-tripped in JSON |
 | 2027-01-01 | `V3.22.00` | Lighting writes: main config (`0x07`) via `cidoo light set main` and per-key colours (`0x09`, L0, 8 pages ACKed) via `cidoo light perkey set`; read-back matched after every write; per-key write switched main mode to 10 automatically; original state (config + L0 colours) restored and verified; side config untouched |
+| 2027-01-01 | `V3.22.00` | Keymap and settings writes: default layer slot 68 (A) → B and Fn layer slot 69 (S) → C via `cidoo keys set` (10 pages ACKed per layer, storing flag polled, read-back matched), both cleared back to empty; lockWin toggled 1 → 0 → 1 with handshake verification; poll rate 8 → 4 → 8 with read-back verification; original state restored |
