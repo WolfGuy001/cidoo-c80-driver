@@ -5,9 +5,10 @@
 Нативное офлайн-приложение для Windows для настройки клавиатуры **CIDOO C80** — замена
 браузерному WebHID-конфигуратору производителя (`cidoo.illumipc.com`).
 
-> **Статус:** этап 1 готов — ядро протокола, HID-транспорт на чистом Win32 и диагностический CLI
-> реализованы и проверены на реальной C80 по USB. Далее — WPF-приложение и остальные функции
-> протокола (подсветка, ремап, макросы, магнитные настройки).
+> **Статус:** этапы 1–2 готовы — ядро протокола, HID-транспорт на чистом Win32, диагностический CLI
+> и полный бэкап конфигурации (только чтение) реализованы и проверены на реальной C80 по USB
+> (75 юнит-тестов проходят). Далее — запись (подсветка, раскладка, макросы, магнитные настройки) и
+> WPF-приложение.
 
 Клавиатура — обычное USB HID-устройство. Онлайн-драйвер — это веб-страница, которая общается с
 клавиатурой через WebHID, а протокол — простые бинарные отчёты. Устройству не нужны ни браузер, ни
@@ -66,14 +67,15 @@ Mica-фон окна через DWM, собственный заголовок, 
 
 ```
 src/
-  Cidoo.Core/            net8.0 — протокол, команды, DeviceSession, модели
+  Cidoo.Core/            net8.0 — протокол, команды, DeviceSession, чтение бэкапа, модели
   Cidoo.Hid/             net8.0-windows — HID-транспорт (SetupAPI + overlapped I/O)
-  Cidoo.Cli/             net8.0-windows — cidoo.exe: probe | info | dump
+  Cidoo.Cli/             net8.0-windows — cidoo.exe: probe | info | dump | backup
   Cidoo.App/             WPF-приложение (этап 7, ещё не создано)
 tests/
-  Cidoo.Core.Tests/      xUnit-тесты (golden-пакеты из живых дампов, поведение сессии)
+  Cidoo.Core.Tests/      xUnit-тесты (golden-пакеты из живых дампов, сессия, JSON бэкапа)
 docs/
   protocol.md            восстановленный протокол C80
+  backup-format.md       формат JSON-бэкапа (схема v1)
   web-driver-research.md как устроен и загружается официальный онлайн-драйвер
   architecture.md        архитектура, правила безопасности, roadmap
   *.ru.md                русские переводы (ссылки со страниц на английском)
@@ -95,6 +97,7 @@ dotnet test Cidoo.sln
 dotnet run --project src/Cidoo.Cli -- probe
 dotnet run --project src/Cidoo.Cli -- info
 dotnet run --project src/Cidoo.Cli -- dump
+dotnet run --project src/Cidoo.Cli -- backup
 ```
 
 `cidoo info` на подключённой C80:
@@ -117,12 +120,38 @@ SupportData  : 00 00 00 00 00 00 00 00 00 01 00 00 7F 1C 01 01 00 00
 - `probe [--vid 2E3C] [--pid C368] [--all]` — список HID-интерфейсов с пометкой `[config]`.
 - `info [--path ...]` — handshake, product info, серийник, расшифрованные возможности.
 - `dump [--path ...]` — сырой hex TX/RX этих команд.
+- `backup [--out file.json] [--no-triggers] [--no-trace]` — чтение всей конфигурации (только
+  чтение) в JSON-бэкап; формат — [docs/backup-format.ru.md](docs/backup-format.ru.md)
+  ([English](docs/backup-format.md)).
+
+`cidoo backup` на подключённой C80 (~1.9 с, ~450 сырых пакетов):
+
+```
+Backup written: ...\cidoo-c80-backup-20270101-123456.json (264432 bytes, 448 raw packets)
+  device     : QK75EHEARGB, firmware V3.22.00, build Aug 20 2026,14:41:39
+  lighting   : main 14 mode(s) maxSpeed=4 maxBrightness=4 config=yes; side 0 mode(s) config=yes
+  customLight: L0 8 page(s) complete, L1 8 page(s) complete
+  keymap     : default 10 page(s) / 132 keys, fn 10 page(s) / 132 keys, fn-editable 1 key(s)
+  macros     : 0 assigned of 10 slot(s)
+  advanced   : 0 entr(y/ies) over 40 page(s)
+  socd       : 0 config(s), power=off
+  axis       : 132 key(s) over 3 page(s)
+  deadband   : 132 key(s) over 5 page(s)
+  triggers   : 132 key(s) read, 0 failed, config=yes
+  settings   : poll rate 8000 Hz, sleep timer n/a, locks [win]
+```
+
+Замечания: C80 возвращает нули для клавиш раскладки на заводских значениях (хранятся только
+переопределения); неиспользуемые слоты макросов — все `0xFF`; бэкап хранит и разобранные поля, и
+сырые пакеты страниц, чтобы будущее восстановление записало обратно ровно то, что было прочитано.
 
 ## Roadmap
 
 - [x] **1. Ядро + CLI**: перечисление HID, очередь сессии с матчингом/ретраями, handshake,
   product info, серийник, сырой дамп пакетов.
-- [ ] **2. Чтение и бэкап**: снять полный конфиг (подсветка, раскладка, макросы, настройки) в бэкап.
+- [x] **2. Чтение и бэкап**: полное чтение конфигурации (подсветка, раскладка, макросы, advanced
+  keys, SOCD, типы переключателей, dead band, trigger-настройки, poll rate) в JSON-бэкап с сырыми
+  пакетами.
 - [ ] **3. Подсветка**: конфиг эффектов (`0x07`/`0x08`), per-key RGB (`0x09`).
 - [ ] **4. Клавиши и настройки**: ремап (`0x18`), Fn-слой, состояние Fn (`0x0E`), таймеры сна и
   флаги (`0x14`).

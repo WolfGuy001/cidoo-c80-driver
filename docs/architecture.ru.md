@@ -2,8 +2,9 @@
 
 [English](architecture.md) | [Русский](architecture.ru.md)
 
-Статус: стек выбран (C# / .NET 8, WPF, сырой Win32 HID). Этап 1 (Core + Hid + CLI) реализован и
-проверен на реальной C80; WPF-приложение — этап 7.
+Статус: стек выбран (C# / .NET 8, WPF, сырой Win32 HID). Этапы 1–2 (Core + Hid + CLI + полный
+бэкап конфигурации только на чтение) реализованы и проверены на реальной C80; запись начинается с
+этапа 3, WPF-приложение — этап 7.
 
 ## Принципы
 
@@ -21,23 +22,26 @@
 
 ```
 src/
-  Cidoo.Core/            net8.0, без Win32/UI-зависимостей                    [реализовано, этап 1]
-    Protocol/            Packet, CommandId, DeviceStatus/HandshakeParser, ProductInfo, SerialNumber
+  Cidoo.Core/            net8.0, без Win32/UI-зависимостей                    [реализовано, этапы 1-2]
+    Protocol/            Packet, CommandId, парсеры статуса, product info, подсветки,
+                         раскладки, custom light, макросов, SOCD, axis, dead band, advanced
+                         keys, trigger config / данных по клавишам, poll rate, sleep timer
     Transport/           IHidTransport (63-байтные пакеты без report ID)
-    Session/             CommandRequest, SessionOptions, DeviceSession
-    Commands/            типизированные запросы/ответы по функциям            [этап 2+]
-    Model/               LightConfig, Keymap, Macro, MagneticSettings         [этап 2+]
-    Profiles/            экспорт/импорт JSON-профилей + формат сырого бэкапа   [этап 2]
+    Session/             CommandRequest, SessionOptions, DeviceSession (одиночное + постраничное чтение)
+    Backup/              ConfigReader, модель DeviceBackup, BackupJson                [этап 2]
+    Commands/            типизированные запросы записи по функциям                   [этап 3+]
+    Model/               редактируемые модели профиля                                [этап 3+]
+    Profiles/            экспорт/импорт JSON-профилей + логика восстановления         [этап 3+]
   Cidoo.Hid/             net8.0-windows                                       [реализовано, этап 1]
     HidDeviceEnumerator  перечисление через SetupAPI, фильтр usage page/usage, метаданные при access=0
     HidDevice            CreateFile + overlapped-цикл ReadFile + overlapped WriteFile
     Native/              объявления P/Invoke
-    HotplugWatcher.cs    уведомления о подключении/отключении                 [этап 2]
-  Cidoo.Cli/             net8.0-windows, cidoo.exe                            [реализовано, этап 1]
-    probe | info | dump
+    HotplugWatcher.cs    уведомления о подключении/отключении                 [этап 7 / позже]
+  Cidoo.Cli/             net8.0-windows, cidoo.exe                            [реализовано, этапы 1-2]
+    probe | info | dump | backup
   Cidoo.App/             net8.0-windows WPF (MVVM)                            [этап 7]
 tests/
-  Cidoo.Core.Tests/      xUnit: golden-пакеты из живых дампов, поведение сессии [реализовано, этап 1]
+  Cidoo.Core.Tests/      xUnit: golden-пакеты из живых дампов, сессия, парсеры, JSON бэкапа [75 тестов]
 ```
 
 ### Поток данных
@@ -66,6 +70,20 @@ DeviceSession  ──▶  IHidTransport (HidDevice)
   дожидается потока перед освобождением хендла.
 - `HidDeviceEnumerator` открывает коллекции с `desiredAccess = 0` для метаданных, поэтому в список
   попадают и клавиатурные/мышиные коллекции; на чтение/запись открывается только `0xFF1B/0x91`.
+- Постраничное чтение (этап 2): `DeviceSession.ExecuteCollectAsync` отправляет запрос и собирает
+  подходящие пакеты, пока не сработает предикат «последняя страница» или устройство не замолчит на
+  `idleTimeoutMs` после последнего пакета. Таймаут ответа относится только к первому пакету;
+  постраничное чтение повторяет попытку, только если не пришло ни одного пакета. Таймер на попытку
+  завершает сбор по простою; в полёте на общем шлюзе остаётся один запрос.
+- `ConfigReader` (этап 2) читает конфигурацию в порядке протокола: идентификация → подсветка
+  (списки + конфиги main/side, custom-light L0/L1) → страницы раскладки default/Fn + редактируемость
+  Fn → 10 слотов макросов → advanced keys → SOCD data/power → типы переключателей → dead band →
+  trigger config + 132 слота триггеров → poll rate, sleep timer, флаги блокировок. Чтение функций
+  включается по флагам возможностей из handshake (`IsCustomLight`, `IsSocd`, `IsMoreSwitch`,
+  `IsDeadBand`, `IsPollRate`); чтение триггеров по клавишам прерывается после 3 неудач подряд, если
+  ни одна клавиша не ответила.
+- JSON-бэкап (`docs/backup-format.ru.md`) хранит разобранные поля, сырые пакеты страниц по
+  функциям и список `transactions` всех TX/RX пакетов (можно отключить).
 
 ## Правила безопасности
 
@@ -96,7 +114,7 @@ Fluent Design **в стиле Wintoys**, а не копия его вёрстк�
 |---|---|---|---|
 | 0 | Документация, декодер, живой пробник | Handshake + product info читаются с C80 | готово |
 | 1 | `Cidoo.Hid` + сессия `Cidoo.Core` + CLI `info`/`dump` | CLI повторяет `docs/protocol.ru.md` на C80; 26 юнит-тестов | **готово** |
-| 2 | Чтение полного конфига (подсветка, раскладка, макросы, настройки) в бэкап | Бэкап проходит туда-обратно; ручные изменения попадают в дамп | план |
+| 2 | Чтение полного конфига (подсветка, раскладка, макросы, настройки) в бэкап | Бэкап проходит туда-обратно; ручные изменения попадают в дамп | **готово** — `cidoo backup`, 1.9 с, 448 пакетов, 75 тестов |
 | 3 | Запись подсветки (эффекты, per-key) | Меняем подсветку из CLI, видим на устройстве, сохраняется после переподключения | план |
 | 4 | Запись раскладки / Fn / настроек | Переназначаем клавишу, нажимаем, проверяем; восстанавливаем из бэкапа | план |
 | 5 | Макросы | Записываем и проигрываем макрос на железе | план |

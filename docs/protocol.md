@@ -284,6 +284,52 @@ Otherwise `packet[1]` is a slot id and the packet means `macroWriteFinish`.
 
 ---
 
+### 3.13 Read requests verified on the C80 (full configuration backup)
+
+Every read below was sent with our Win32 transport and the response was decoded on a live C80
+(USB, firmware `V3.22.00`). `payload` always means `packet[5..5+packet[4])`.
+
+| Feature | Request | Response / decoding | C80 value |
+|---|---|---|---|
+| Main light effect list | `0x0A`, `[1]=0x00` | one packet; list = `payload[0..len-4)`, `maxSpeed = payload[len-2]`, `maxBrightness = payload[len-1]` | 14 modes `[2,1,3,9,4,0,14,15,6,7,11,12,16,8]`, speed 4, brightness 4 |
+| Side light effect list | `0x02`, `[1]=0x00` | same layout | 0 modes, speed 4, brightness 4 |
+| Main light config | `0x07`, `[1]=0x01` | one packet, `len=12`, payload fields as in 3.4 | mode 2, brightness 1, speed 0, fg `FF00FF`, bg `000000`, direction 4, fullColor 0, power 0, timer 0 |
+| Side light config | `0x08`, `[1]=0x01` | same layout | mode 2, brightness 4, speed 3, fg `FF0000`, bg `000000`, direction 0, fullColor 1, power 0, timer 0 |
+| Custom-light current layer | `0x09`, `[1]=0x20` | `packet[1]` = layer; empty payload | layer 0 |
+| Custom-light per-key colours | `0x09`, `[1]=0x80` (L0) or `0x81` (L1) | 8 pages (`page = packet[2..3]`): pages 0..6 carry 54 bytes (18 keys), page 7 carries 18 bytes (6 keys); RGB triples at `packet[5..]`; `index = page*18 + i` | 132 keys per layer (L0: 8 non-zero, L1: 34 non-zero) |
+| Keymap layers | `0x18`, `[1]=0x80` (default) or `0x82` (Fn) | 10 pages (`page = packet[2..3]`): pages 0..8 carry 56 bytes (14 keys), page 9 carries 24 bytes (6 keys); 4 bytes per key at `packet[5+4i]`; `index = page*14 + i` | 132 slots per layer, **all zeroes** — see note below |
+| Fn-key editability | `0x0E` | `len = packet[4] = 22` columns; byte `packet[5+col]`, bits 0..5 = row; `index = row*22 + col` | `[121]` |
+| Sleep timer | `0x14`, `[1]=0x02` | valid when `packet[1] == 0x02`: `sleep = packet[8..9]` BE, `standby = packet[10..11]` BE | USB returns an empty packet (`packet[1]=0`): not applicable |
+| Poll rate | `0x21`, `[4]=0x01`, `[5]=0x09` | `packet[6]` = rate code | `8` → 8000 Hz (map 1/2/4/8 → 1000/2000/4000/8000 Hz) |
+| Macro slot | `0x19`, `[1]=0x80+slot` (0..9) | 5 pages (0..4) of 58 bytes, last page 24 bytes; stop at page 4 or `count == 0`; 256-byte slot model, see note | 10 slots, all `0xFF` = unused |
+| Advanced keys | `0x22`, `[1]=0x80` | 40 pages (0..39), `count = 40`; `packet[5]` = type (0 = empty, 1..6 = in use) | 40 pages, no entries |
+| SOCD data | `0x24`, `[1]=0x01` | 2 pages (0..1), 40 bytes = 10 entries × 4 (state, model, key1, key2); `index = page*10 + i`; skip state 0 and `07 FF FF FF` | 0 configs |
+| SOCD power | `0x24`, `[1]=0x02` | `len=6`; `payload[0]` = power, `payload[4..5]` = key codes | power off, key codes `FA E5` |
+| Switch types (axis) | `0x25`, `[1]=0x02` | 3 pages (0..2); `count = packet[4]`, values at `packet[5..]`; `index = page*58 + i` | 132 keys, all `0x13` |
+| Dead band | `0x26`, `[1]=0x00` | 5 pages (0..4); 29 entries × 2 bytes (top, bottom) per page; `index = page*29 + i` (< 132) | 132 keys, all zero |
+| Trigger config | `0x21`, `[4]=0x18`, `[5]=0x04` | `unitRaw = packet[7]` (0 → 10); `maxRaw = packet[9]<<8 | packet[6]`; `minRaw = packet[10]`; unit = `unitRaw / 100` (or `/1000` when `isHighPrecision`) | unit 0.01 mm, min 0.10 mm, max 3.40 mm (unitRaw 1, maxRaw 340, minRaw 10) |
+| Trigger per key | `0x21`, `[4]=0x18`, `[5]=0x05`, `[6]=row`, `[7]=col` | `mode = packet[6]`, `travel = packet[11]<<8 | packet[7]`, `interval1 = packet[13]<<8 | packet[9]`, `interval2 = packet[14]<<8 | packet[10]`; row/col echoed at `packet[15..16]` | 6 × 22 = 132 slots, every slot `mode 0 / travel 170 / intervals 1,1` |
+| Preset index query | `0x21`, `[5]=0x11`, no response expected | unsolicited `presetIndex` event: `packet[6]` = index, `packet[7]==1` = report kind | no packet received within 500 ms over USB; not used for backup |
+
+**Keymap zeroes.** The C80 returns all zeroes for both keymap layers in the factory state. The
+vendor app merges these responses with a per-product layout file (`config/keys/<product>.json`):
+keys whose device entry differs from the firmware default are overrides, everything else is the
+default. So zero means "firmware default / no override". Our backup stores the raw page bytes and
+the parsed slots exactly as returned; a future restore writes those bytes back unchanged.
+
+**Macro slot model (newer app layer, 256 bytes).** Pages are assembled into a 256-byte buffer at
+58-byte page offsets. Header: `[0] = index | (isCopy ? 0x80 : 0)`, `[1] = type`, `[3] = stepLen`,
+`[4..5] = count` (big-endian). `stepLen` outside 4..248 means the slot is unused (all `0xFF` on an
+empty C80). Steps are 4 bytes each starting at buffer offset 8: `keyCode`, `flags`
+(`type = flags & 0x0F`, `state = flags >> 4`), `delay` (big-endian). Two page layouts exist and are
+auto-detected from page 1: *flat* (payloads concatenated directly at `page*58 - 8` in step space)
+and *page* (each page repeats the 8-byte header; payload bytes from index 8 go to `page*50`).
+
+**Timing.** A complete read of every feature above (including all 132 trigger slots) takes about
+1.9 s on the C80 over USB and produces ~450 raw packets.
+
+---
+
 ## 4. Command scheduling (what the vendor driver does) **[js]**
 
 The app wraps every exchange in a single-queue scheduler (`execute({ name, packets, matcher,
@@ -304,12 +350,15 @@ Our implementation reproduces this queue model, with explicit timeouts, cancella
 
 ## 5. Open questions (to pin during implementation)
 
-- Exact write payloads for lighting (`0x07`/`0x08`/`0x09`), keymap (`0x18`), macros (`0x19`),
-  magnetic settings (`0x21` sub-commands) and how "save to keyboard" / flash storing is triggered.
-- Whether commands differ in Bluetooth / 2.4 GHz modes (handshake `mode` byte `0x01` / `0x02`).
+- Exact write payloads and save-to-flash semantics for lighting (`0x07`/`0x08`/`0x09`), keymap
+  (`0x18`), macros (`0x19`), advanced keys (`0x22`), SOCD (`0x24`), switch types (`0x25`),
+  dead band (`0x26`) and trigger settings (`0x21` sub-commands).
+- Whether commands differ in Bluetooth / 2.4 GHz modes (handshake `mode` byte `0x01` / `0x02`);
+  sleep timer and preset-index query are expected to work there (untested — tested unit is wired USB).
 - Meaning of `packet[4] = 0x11` in the handshake response.
-- Full `0x21` sub-command map (calibration progress, dead band, rapid trigger, SOCD, poll rate,
-  gamepad, DKS, MDS, switch type).
+- Full `0x21` sub-command map (calibration sequence, ADC test, trigger test `0x02`/`0x03`, etc.).
+- Source of the default keymap/layout metadata (vendor layout JSON is not stored on the device) —
+  needed for the UI key names/positions.
 - Bootloader / firmware update flow (`0x0B`) — documented only for completeness, not implemented.
 
 ## 6. Verification log
@@ -317,3 +366,4 @@ Our implementation reproduces this queue model, with explicit timeouts, cancella
 | Date | Firmware | What was checked |
 |---|---|---|
 | 2027-01-01 | `V3.22.00` | USB enumeration, handshake `0x01`, product info `0x0D` (pages 0 and 1), serial `0x15` — via `cidoo info` / `cidoo dump` (raw Win32 HID, no third-party libraries) |
+| 2027-01-01 | `V3.22.00` | Full read-only configuration backup (`cidoo backup`, 1.9 s, ~450 packets): lighting lists and configs (main + side), custom light L0/L1 (8 pages each), keymap default/Fn (10 pages each), Fn editability, 10 macro slots, advanced keys, SOCD data/power, switch types, dead band, trigger config, 132 per-key trigger slots, poll rate — all decoded and round-tripped in JSON |

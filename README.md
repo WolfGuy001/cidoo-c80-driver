@@ -5,9 +5,10 @@
 An offline, native Windows control app for the **CIDOO C80** keyboard — a replacement for the
 vendor's browser-only WebHID configurator (`cidoo.illumipc.com`).
 
-> **Status:** stage 1 done — protocol core, raw Win32 HID transport and a diagnostic CLI are
-> implemented and verified on a real C80 over USB. The WPF app and the remaining protocol
-> features (lighting, keymap, macros, magnetic settings) come next.
+> **Status:** stages 1–2 done — protocol core, raw Win32 HID transport, diagnostic CLI and a
+> full read-only configuration backup are implemented and verified on a real C80 over USB
+> (75 unit tests pass). Writes (lighting, keymap, macros, magnetic settings) and the WPF app
+> come next.
 
 The keyboard is a standard USB HID device. Its vendor configurator is a web page that talks to the
 keyboard through WebHID, and the protocol is plain binary reports. Nothing in the device requires
@@ -66,14 +67,15 @@ vendor web app (not native, still depends on WebHID quirks and the obfuscated ve
 
 ```
 src/
-  Cidoo.Core/            net8.0 — protocol, commands, DeviceSession, models
+  Cidoo.Core/            net8.0 — protocol, commands, DeviceSession, backup reader, models
   Cidoo.Hid/             net8.0-windows — Win32 HID transport (SetupAPI + overlapped I/O)
-  Cidoo.Cli/             net8.0-windows — cidoo.exe: probe | info | dump
+  Cidoo.Cli/             net8.0-windows — cidoo.exe: probe | info | dump | backup
   Cidoo.App/             WPF app (stage 7, not created yet)
 tests/
-  Cidoo.Core.Tests/      xUnit tests (live-capture golden packets, session behaviour)
+  Cidoo.Core.Tests/      xUnit tests (live-capture golden packets, session behaviour, backup JSON)
 docs/
   protocol.md            Reverse-engineered C80 HID protocol
+  backup-format.md       JSON backup format (schema v1)
   web-driver-research.md How the official online driver is built and loaded
   architecture.md        Architecture, safety rules, roadmap
   *.ru.md                Russian translations (linked from each English page)
@@ -95,6 +97,7 @@ dotnet test Cidoo.sln
 dotnet run --project src/Cidoo.Cli -- probe
 dotnet run --project src/Cidoo.Cli -- info
 dotnet run --project src/Cidoo.Cli -- dump
+dotnet run --project src/Cidoo.Cli -- backup
 ```
 
 `cidoo info` on a connected C80:
@@ -117,13 +120,37 @@ SupportData  : 00 00 00 00 00 00 00 00 00 01 00 00 7F 1C 01 01 00 00
 - `probe [--vid 2E3C] [--pid C368] [--all]` — list HID interfaces, marking the `[config]` one.
 - `info [--path ...]` — handshake, product info, serial number, decoded capabilities.
 - `dump [--path ...]` — raw TX/RX hex for those commands.
+- `backup [--out file.json] [--no-triggers] [--no-trace]` — read the whole configuration
+  (read-only) into a JSON backup; format in [docs/backup-format.md](docs/backup-format.md)
+  ([Русский](docs/backup-format.ru.md)).
+
+`cidoo backup` on a connected C80 (~1.9 s, ~450 raw packets):
+
+```
+Backup written: ...\cidoo-c80-backup-20270101-123456.json (264432 bytes, 448 raw packets)
+  device     : QK75EHEARGB, firmware V3.22.00, build Aug 20 2026,14:41:39
+  lighting   : main 14 mode(s) maxSpeed=4 maxBrightness=4 config=yes; side 0 mode(s) config=yes
+  customLight: L0 8 page(s) complete, L1 8 page(s) complete
+  keymap     : default 10 page(s) / 132 keys, fn 10 page(s) / 132 keys, fn-editable 1 key(s)
+  macros     : 0 assigned of 10 slot(s)
+  advanced   : 0 entr(y/ies) over 40 page(s)
+  socd       : 0 config(s), power=off
+  axis       : 132 key(s) over 3 page(s)
+  deadband   : 132 key(s) over 5 page(s)
+  triggers   : 132 key(s) read, 0 failed, config=yes
+  settings   : poll rate 8000 Hz, sleep timer n/a, locks [win]
+```
+
+Notes: the C80 returns zeroes for keymap entries at firmware defaults (only overrides are stored);
+unused macro slots are all `0xFF`; the backup stores both parsed fields and the raw page packets so
+a future restore can write back exactly what was read.
 
 ## Roadmap
 
 - [x] **1. Core + CLI**: HID enumeration, session queue with matching/retries, handshake, product
   info, serial, raw packet dump.
-- [ ] **2. Read & backup**: capture the full configuration (lighting, keymap, macros, settings) into
-  a backup.
+- [x] **2. Read & backup**: full configuration read (lighting, keymap, macros, advanced keys, SOCD,
+  switch types, dead band, trigger settings, poll rate) into a JSON backup with raw packets.
 - [ ] **3. Lighting**: effect config (`0x07`/`0x08`), per-key RGB (`0x09`).
 - [ ] **4. Keys & settings**: remapping (`0x18`), Fn layer, Fn key state (`0x0E`), sleep timer and
   flags (`0x14`).

@@ -2,8 +2,9 @@
 
 [English](architecture.md) | [Русский](architecture.ru.md)
 
-Status: stack decided (C# / .NET 8, WPF, raw Win32 HID). Stage 1 (Core + Hid + CLI) is
-implemented and verified on a real C80; the WPF app is stage 7.
+Status: stack decided (C# / .NET 8, WPF, raw Win32 HID). Stages 1–2 (Core + Hid + CLI + full
+read-only configuration backup) are implemented and verified on a real C80; writes start at
+stage 3, the WPF app is stage 7.
 
 ## Principles
 
@@ -20,23 +21,26 @@ implemented and verified on a real C80; the WPF app is stage 7.
 
 ```
 src/
-  Cidoo.Core/            net8.0, no Win32/UI dependencies                     [implemented, stage 1]
-    Protocol/            Packet, CommandId, DeviceStatus/HandshakeParser, ProductInfo, SerialNumber
+  Cidoo.Core/            net8.0, no Win32/UI dependencies                     [implemented, stages 1-2]
+    Protocol/            Packet, CommandId, parsers for status, product info, lighting,
+                         keymap, custom light, macros, SOCD, axis, dead band, advanced keys,
+                         trigger config / per-key data, poll rate, sleep timer
     Transport/           IHidTransport (63-byte packets, no report ID)
-    Session/             CommandRequest, SessionOptions, DeviceSession
-    Commands/            typed requests/responses per feature                 [stage 2+]
-    Model/               LightConfig, Keymap, Macro, MagneticSettings         [stage 2+]
-    Profiles/            JSON profile export/import + raw backup format       [stage 2]
+    Session/             CommandRequest, SessionOptions, DeviceSession (single + paged reads)
+    Backup/              ConfigReader, DeviceBackup model, BackupJson                [stage 2]
+    Commands/            typed write requests per feature                            [stage 3+]
+    Model/               editable profile models                                     [stage 3+]
+    Profiles/            JSON profile export/import + restore logic                  [stage 3+]
   Cidoo.Hid/             net8.0-windows                                       [implemented, stage 1]
     HidDeviceEnumerator  SetupAPI enumeration, usage page/usage filter, metadata via access=0
     HidDevice            CreateFile + overlapped ReadFile loop + overlapped WriteFile
     Native/              P/Invoke declarations
-    HotplugWatcher.cs    Device arrival/removal notification                  [stage 2]
-  Cidoo.Cli/             net8.0-windows, cidoo.exe                            [implemented, stage 1]
-    probe | info | dump
+    HotplugWatcher.cs    Device arrival/removal notification                  [stage 7 / later]
+  Cidoo.Cli/             net8.0-windows, cidoo.exe                            [implemented, stages 1-2]
+    probe | info | dump | backup
   Cidoo.App/             net8.0-windows WPF (MVVM)                            [stage 7]
 tests/
-  Cidoo.Core.Tests/      xUnit: live-capture golden packets, session behaviour [implemented, stage 1]
+  Cidoo.Core.Tests/      xUnit: live-capture golden packets, session, parsers, backup JSON [75 tests]
 ```
 
 ### Data flow
@@ -65,6 +69,19 @@ Implemented details (stage 1):
   joins the reader before releasing the handle.
 - `HidDeviceEnumerator` opens collections with `desiredAccess = 0` for metadata, so keyboard/mouse
   collections can be listed too; only the `0xFF1B/0x91` collection is opened read/write.
+- Paged reads (stage 2): `DeviceSession.ExecuteCollectAsync` sends a request and collects matching
+  packets until a "last page" predicate fires or the device is idle for `idleTimeoutMs` after the
+  last packet. The response timeout applies only to the first packet; paged reads retry only when
+  no packet arrives at all. A `Timer` per attempt completes collection on idle; one request stays
+  in flight on the shared request gate.
+- `ConfigReader` (stage 2) reads the full configuration in protocol order: identity → lighting
+  (main/side lists + configs, custom-light L0/L1) → keymap default/Fn pages + Fn editability →
+  10 macro slots → advanced keys → SOCD data/power → switch types → dead band → trigger config +
+  132 per-key trigger slots → poll rate, sleep timer, lock flags. Feature reads are gated by the
+  handshake capability flags (`IsCustomLight`, `IsSocd`, `IsMoreSwitch`, `IsDeadBand`,
+  `IsPollRate`); per-key trigger reads abort after 3 consecutive failures if nothing succeeded.
+- Backup JSON (`docs/backup-format.md`) stores parsed fields, raw page packets per feature and a
+  `transactions` list of every TX/RX packet (can be disabled).
 
 ## Safety rules
 
@@ -94,7 +111,7 @@ Fluent Design **in the style of Wintoys**, not a clone of its layout or assets:
 |---|---|---|---|
 | 0 | Research docs, decoder tool, live probe | Handshake + product info read from the C80 | done |
 | 1 | `Cidoo.Hid` + `Cidoo.Core` session + CLI `info`/`dump` | CLI reproduces `docs/protocol.md` on the C80; 26 unit tests | **done** |
-| 2 | Read full config (lighting, keymap, macros, settings) into a backup | Backup round-trips; changes after a manual edit are captured | planned |
+| 2 | Read full config (lighting, keymap, macros, settings) into a backup | Backup round-trips; changes after a manual edit are captured | **done** — `cidoo backup`, 1.9 s, 448 packets, 75 tests |
 | 3 | Lighting writes (effects, per-key) | Change lighting from CLI, observe on device, persists after replug | planned |
 | 4 | Keymap / Fn / settings writes | Remap a key, press it, verify; restore from backup | planned |
 | 5 | Macros | Record and play a macro on hardware | planned |
