@@ -1,5 +1,7 @@
 # CIDOO C80 HID protocol
 
+[English](protocol.md) | [Русский](protocol.ru.md)
+
 Reconstructed from the vendor's online configurator (`cidoo.illumipc.com`, `app.js`) and verified
 against live traffic on a CIDOO C80 (USB, firmware `V3.22.00`, product string `QK75EHEARGB`).
 
@@ -149,12 +151,16 @@ Live response from the C80 (packet bytes, report ID stripped):
 
 (Older app code names `sd[9]` `isPrcs`; the newer layer calls the same bit `isSocd`.)
 
-### 3.2 Product info — `0x0D` **[live]**
+### 3.2 Product info — `0x0D` (`QueryProductInfo`, paged) **[live]**
 
 Request: `packet[0] = 0x0D`.
-Response: `packet[0] = 0x0D`, `packet[4] = length`, `packet[5..5+len)` = UTF-8 CSV string.
+Response: `packet[0] = 0x0D`, `page = packet[2] << 8 | packet[3]`, `packet[4] = length`,
+`packet[5..5+len)` = UTF-8 string (NUL/space padded).
 
-C80 response: `0D 00 00 00 32` + `"W669,34,KB,ML,QK75EHEARGB,V3.22.00"` + NUL padding.
+| Page | Content | C80 value |
+|---|---|---|
+| 0 | Product CSV | `W669,34,KB,ML,QK75EHEARGB,V3.22.00` |
+| 1 | Build timestamp | `Aug 20 2026,14:41:39` |
 
 ```
 infos[0] = W669
@@ -164,6 +170,13 @@ infos[3] = ML
 infos[4] = QK75EHEARGB   <- product identifier
 infos[5] = V3.22.00      <- firmware
 ```
+
+Both pages arrive as separate packets: page 0 with the data above, page 1 right after it
+(observed arriving with the next exchange if the host does not read it immediately). The vendor
+app sends `0x0D` with `collectPages: true`, waits for the page-1 packet (`matcher: page == 1`,
+idle timeout 300 ms) and then uses the first collected page as the product CSV. Our session
+matches page 0 explicitly and ignores page-1 packets; `ProductInfo.TryParse` rejects any page
+other than 0.
 
 ### 3.3 Serial number — `0x15` **[live]**
 
@@ -298,3 +311,9 @@ Our implementation reproduces this queue model, with explicit timeouts, cancella
 - Full `0x21` sub-command map (calibration progress, dead band, rapid trigger, SOCD, poll rate,
   gamepad, DKS, MDS, switch type).
 - Bootloader / firmware update flow (`0x0B`) — documented only for completeness, not implemented.
+
+## 6. Verification log
+
+| Date | Firmware | What was checked |
+|---|---|---|
+| 2027-01-01 | `V3.22.00` | USB enumeration, handshake `0x01`, product info `0x0D` (pages 0 and 1), serial `0x15` — via `cidoo info` / `cidoo dump` (raw Win32 HID, no third-party libraries) |
