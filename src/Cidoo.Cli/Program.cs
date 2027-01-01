@@ -52,6 +52,8 @@ internal static class Program
             return await KeysAsync(args.Skip(1).ToArray()).ConfigureAwait(false);
         if (command == "settings")
             return await SettingsAsync(args.Skip(1).ToArray()).ConfigureAwait(false);
+        if (command == "macros")
+            return await MacrosAsync(args.Skip(1).ToArray()).ConfigureAwait(false);
 
         var options = new Options(args.Skip(1));
 
@@ -768,6 +770,10 @@ internal static class Program
     {
         if (binding.IsBlank)
             return "default (empty slot)";
+        if (binding.Code1 == 0x10)
+            return $"macro slot {binding.Code3} (hid 0x{binding.HidCode:X2})";
+        if (binding.Code1 == 0x01)
+            return "Fn";
         if (binding.Code1 == 0 && binding.HidCode is >= 0x04 and <= 0xE7)
         {
             KeyLayoutEntry? named = C80KeyLayout.Keys.FirstOrDefault(e => e.HidUsage == binding.HidCode);
@@ -993,6 +999,268 @@ internal static class Program
             """);
     }
 
+    private static async Task<int> MacrosAsync(string[] args)
+    {
+        if (args.Length == 0 || args[0] is "-h" or "--help" or "help")
+        {
+            PrintMacrosUsage();
+            return 0;
+        }
+
+        string action = args[0].ToLowerInvariant();
+        var options = new Options(args.Skip(1));
+        return action switch
+        {
+            "get" => await MacrosGetAsync(options).ConfigureAwait(false),
+            "set" => await MacrosSetAsync(options).ConfigureAwait(false),
+            "bind" => await MacrosBindAsync(options).ConfigureAwait(false),
+            "clear" => await MacrosClearAsync(options).ConfigureAwait(false),
+            _ => throw new CliUsageException($"Unknown macros action '{args[0]}'."),
+        };
+    }
+
+    private static async Task<int> MacrosGetAsync(Options options)
+    {
+        EnsureKnownOptions(options, "path", "vid", "pid", "slot");
+        int singleSlot = options.Has("slot") ? ParseMacroSlot(options.Get("slot")) : -1;
+        HidDeviceInfo? target = FindTarget(options);
+        if (target is null)
+        {
+            PrintTargetNotFound();
+            return 1;
+        }
+
+        await using var device = new HidDevice(target);
+        await using var session = new DeviceSession(device);
+        await session.ConnectAsync().ConfigureAwait(false);
+        var service = new MacroService(session);
+
+        List<MacroSlotData> slots = singleSlot >= 0
+            ? new List<MacroSlotData> { await service.GetSlotAsync(singleSlot).ConfigureAwait(false) }
+            : await service.GetAllSlotsAsync().ConfigureAwait(false);
+        Console.WriteLine($"Macros: {slots.Count(s => s.IsAssigned)} assigned");
+        foreach (MacroSlotData macro in slots)
+            PrintMacroSlot(macro);
+        return 0;
+    }
+
+    private static async Task<int> MacrosSetAsync(Options options)
+    {
+        EnsureKnownOptions(options, "path", "vid", "pid", "slot", "steps", "count", "type");
+        int slot = ParseMacroSlot(options.Get("slot"));
+        string stepsText = options.Get("steps") ?? throw new CliUsageException("--steps \"KEY:down[:delay[:type]],...\" is required.");
+        List<MacroStep> steps = ParseMacroSteps(stepsText);
+        byte type = options.Get("type") is { } typeValue ? ParseByteValue(typeValue, "--type") : (byte)0;
+        if (type > 0x0F)
+            throw new CliUsageException("--type expects 0..15.");
+        int count = options.Get("count") is { } countValue ? ParseIntRange(countValue, "--count", 0, 65535) : 1;
+        byte[] data = MacroPackets.BuildSlotData(slot, type, count, steps);
+
+        HidDeviceInfo? target = FindTarget(options);
+        if (target is null)
+        {
+            PrintTargetNotFound();
+            return 1;
+        }
+
+        await using var device = new HidDevice(target);
+        await using var session = new DeviceSession(device);
+        await session.ConnectAsync().ConfigureAwait(false);
+        var service = new MacroService(session);
+
+        MacroWriteResult result = await service.WriteSlotAsync(slot, data).ConfigureAwait(false);
+        await Task.Delay(120).ConfigureAwait(false);
+        MacroSlotData after = await service.GetSlotAsync(slot).ConfigureAwait(false);
+        bool verified = after.IsAssigned
+            && after.Index == slot
+            && after.Type == type
+            && after.Count == count
+            && after.Steps.Count == steps.Count
+            && StepsEqual(after.Steps, steps);
+
+        Console.WriteLine($"Macro slot {slot}: wrote {MacroPackets.PageCount} page(s) ({MacroPackets.SlotSize} bytes), device ack: {(result.Acked ? "yes" : "no (fire-and-forget)")}");
+        PrintMacroSlot(after);
+        Console.WriteLine($"  read-back matches written macro: {(verified ? "yes" : "no")}");
+        return verified ? 0 : 1;
+    }
+
+    private static async Task<int> MacrosBindAsync(Options options)
+    {
+        EnsureKnownOptions(options, "path", "vid", "pid", "slot", "layer", "index", "hid", "no-storing-wait");
+        int slot = ParseMacroSlot(options.Get("slot"));
+        bool fnLayer = ParseFnLayer(options);
+        int keyIndex = ParseRequiredKeyIndex(options);
+        HidDeviceInfo? target = FindTarget(options);
+        if (target is null)
+        {
+            PrintTargetNotFound();
+            return 1;
+        }
+
+        await using var device = new HidDevice(target);
+        await using var session = new DeviceSession(device);
+        await session.ConnectAsync().ConfigureAwait(false);
+        var macroService = new MacroService(session);
+        MacroSlotData macro = await macroService.GetSlotAsync(slot).ConfigureAwait(false);
+        if (!macro.IsAssigned)
+            throw new CidooException($"Macro slot {slot} is empty; write a macro with 'cidoo macros set --slot {slot} --steps ...' first.");
+
+        byte hidCode;
+        if (options.Get("hid") is { } hidValue)
+        {
+            hidCode = ParseByteValue(hidValue, "--hid");
+        }
+        else
+        {
+            hidCode = C80KeyLayout.TryGetByIndex(keyIndex, out KeyLayoutEntry? physical) && physical is not null
+                ? (byte)physical.HidUsage
+                : (byte)0;
+        }
+
+        var keymap = new KeymapService(session);
+        KeyLayerState before = await keymap.GetLayerAsync(fnLayer).ConfigureAwait(false);
+        var updated = (byte[])before.Data.Clone();
+        int offset = keyIndex * 4;
+        updated[offset] = 0x10;
+        updated[offset + 1] = hidCode;
+        updated[offset + 2] = (byte)slot;
+        updated[offset + 3] = 0;
+        var binding = new KeyBinding { Index = keyIndex, Code1 = 0x10, HidCode = hidCode, Code3 = (byte)slot, Code4 = 0 };
+        Console.WriteLine($"Binding macro slot {slot} to {(fnLayer ? "Fn" : "default")} key slot {keyIndex} ({C80KeyLayout.GetName(keyIndex)}): code1=0x10 hid=0x{hidCode:X2} code3={slot}");
+        return await WriteLayerAndVerifyAsync(keymap, fnLayer, before, updated, binding, options).ConfigureAwait(false);
+    }
+
+    private static async Task<int> MacrosClearAsync(Options options)
+    {
+        EnsureKnownOptions(options, "path", "vid", "pid", "slot");
+        int slot = ParseMacroSlot(options.Get("slot"));
+        HidDeviceInfo? target = FindTarget(options);
+        if (target is null)
+        {
+            PrintTargetNotFound();
+            return 1;
+        }
+
+        await using var device = new HidDevice(target);
+        await using var session = new DeviceSession(device);
+        await session.ConnectAsync().ConfigureAwait(false);
+        var service = new MacroService(session);
+
+        await service.DeleteSlotAsync(slot).ConfigureAwait(false);
+        await Task.Delay(40).ConfigureAwait(false);
+        MacroWriteResult result = await service.WriteSlotAsync(slot, MacroPackets.BuildEmptySlotData()).ConfigureAwait(false);
+        await Task.Delay(120).ConfigureAwait(false);
+        MacroSlotData after = await service.GetSlotAsync(slot).ConfigureAwait(false);
+        bool verified = !after.IsAssigned;
+        Console.WriteLine($"Macro slot {slot}: cleared (delMacroValue + zeroed slot image), device ack: {(result.Acked ? "yes" : "no (fire-and-forget)")}, read-back unassigned: {(verified ? "yes" : "no")}");
+        Console.WriteLine("  note: key bindings pointing at this macro are not changed; use 'cidoo keys clear --layer ... --index N' to unbind.");
+        return verified ? 0 : 1;
+    }
+
+    private static void PrintMacroSlot(MacroSlotData macro)
+    {
+        if (!macro.IsAssigned)
+        {
+            Console.WriteLine($"  slot {macro.Slot}: (unused)");
+            return;
+        }
+        Console.WriteLine($"  slot {macro.Slot}: index={macro.Index} type={macro.Type} steps={macro.Steps.Count} count={macro.Count} stepLen={macro.StepLength} isCopy={macro.IsCopy}");
+        for (int i = 0; i < macro.Steps.Count; i++)
+        {
+            MacroStep step = macro.Steps[i];
+            string keyName = step.KeyCode is >= 0x04 and <= 0xE7
+                ? C80KeyLayout.Keys.FirstOrDefault(e => e.HidUsage == step.KeyCode)?.Name ?? $"0x{step.KeyCode:X2}"
+                : $"0x{step.KeyCode:X2}";
+            string state = step.State == 1 ? "down" : step.State == 0 ? "up" : $"state={step.State}";
+            Console.WriteLine($"    step {i,2}: key 0x{step.KeyCode:X2} ({keyName}) type={step.Type} {state} delay={step.Delay}");
+        }
+    }
+
+    private static List<MacroStep> ParseMacroSteps(string text)
+    {
+        var steps = new List<MacroStep>();
+        foreach (string rawToken in text.Split(',', StringSplitOptions.RemoveEmptyEntries))
+        {
+            string token = rawToken.Trim();
+            if (token.Length == 0)
+                continue;
+            string[] parts = token.Split(':');
+            if (parts.Length < 2 || parts.Length > 4)
+                throw new CliUsageException($"Invalid step '{token}'. Expected KEY:down|up[:delay[:type]].");
+            string keyPart = parts[0].Trim();
+            byte keyCode;
+            if (C80KeyLayout.TryResolveKey(keyPart, out _, out int usage))
+                keyCode = (byte)usage;
+            else if (keyPart.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+                keyCode = ParseByteValue(keyPart, "step key");
+            else
+                throw new CliUsageException($"Unknown key '{keyPart}' in step '{token}'. Use a C80 key name (e.g. A, F5) or a raw HID usage like 0x04.");
+
+            byte state = parts[1].Trim().ToLowerInvariant() switch
+            {
+                "down" or "press" or "1" => 1,
+                "up" or "release" or "0" => 0,
+                _ => throw new CliUsageException($"Invalid state '{parts[1]}' in step '{token}'. Expected 'down' or 'up'."),
+            };
+            int delay = parts.Length >= 3 && parts[2].Length > 0 ? ParseIntRange(parts[2], "step delay", 0, 65535) : 0;
+            byte type = parts.Length >= 4 && parts[3].Length > 0 ? ParseByteValue(parts[3], "step type") : (byte)0;
+            if (type > 0x0F)
+                throw new CliUsageException($"Invalid type '{parts[3]}' in step '{token}'. Expected 0..15.");
+            steps.Add(new MacroStep { KeyCode = keyCode, Type = type, State = state, Delay = delay });
+        }
+        if (steps.Count == 0)
+            throw new CliUsageException("--steps must contain at least one step.");
+        if (steps.Count > MacroPackets.MaxSteps)
+            throw new CliUsageException($"A macro can hold at most {MacroPackets.MaxSteps} steps.");
+        return steps;
+    }
+
+    private static bool StepsEqual(IReadOnlyList<MacroStep> actual, IReadOnlyList<MacroStep> expected)
+    {
+        if (actual.Count != expected.Count)
+            return false;
+        for (int i = 0; i < actual.Count; i++)
+        {
+            if (actual[i].KeyCode != expected[i].KeyCode || actual[i].Type != expected[i].Type
+                || actual[i].State != expected[i].State || actual[i].Delay != expected[i].Delay)
+                return false;
+        }
+        return true;
+    }
+
+    private static int ParseMacroSlot(string? value)
+    {
+        if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int slot) && slot >= 0 && slot < MacroPackets.SlotCount)
+            return slot;
+        throw new CliUsageException($"--slot expects a macro slot 0..{MacroPackets.SlotCount - 1}, got '{value}'.");
+    }
+
+    private static void PrintMacrosUsage()
+    {
+        Console.WriteLine(
+            """
+            cidoo macros - macro slots (0x19)
+
+            Usage:
+              cidoo macros get [--slot N] [--path <device-path>]
+                  Show macro slots (steps, delays) or one slot in detail.
+
+              cidoo macros set --slot N --steps "KEY:down[:delay[:type]],KEY:up[:delay[:type]],..." [--count 1] [--type 0]
+                  Build a macro and write its 256-byte slot image (5 pages). KEY is a C80 key name
+                  (A, B, F5, Space, ...) or raw HID usage 0xNN; delay is 0..65535 ms stored in the
+                  step's delay field; type is 0..15 (default 0).
+                  Example: --steps "B:down:30,B:up:0"  (press B, delay 30 ms, release B).
+
+              cidoo macros bind --slot N --layer default|fn --index KEYSLOT [--hid H] [--no-storing-wait]
+                  Bind macro slot N to keymap slot KEYSLOT (writes code1=0x10, hidCode=physical
+                  key's HID usage, code3=N): ACK, storing wait, read-back verification.
+
+              cidoo macros clear --slot N
+                  Delete the macro (0x19 sub 0x03) and write a zeroed slot image. Key bindings
+                  pointing at this macro are not changed; clear them with 'cidoo keys clear'.
+            """);
+    }
+
     private static void PrintLightUsage()
     {
         Console.WriteLine(
@@ -1046,6 +1314,9 @@ internal static class Program
 
               cidoo settings ... (run 'cidoo settings --help')
                   Read or write lock flags, poll rate and sleep timer.
+
+              cidoo macros ... (run 'cidoo macros --help')
+                  Read or write macro slots: get / set / bind / clear.
             """);
     }
 
