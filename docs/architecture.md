@@ -2,9 +2,9 @@
 
 [English](architecture.md) | [Русский](architecture.ru.md)
 
-Status: stack decided (C# / .NET 8, WPF, raw Win32 HID). Stages 1–2 (Core + Hid + CLI + full
-read-only configuration backup) are implemented and verified on a real C80; writes start at
-stage 3, the WPF app is stage 7.
+Status: stack decided (C# / .NET 8, WPF, raw Win32 HID). Stages 1–3 (Core + Hid + CLI, full
+read-only configuration backup, lighting writes) are implemented and verified on a real C80;
+keymap/settings writes start at stage 4, the WPF app is stage 7.
 
 ## Principles
 
@@ -28,19 +28,20 @@ src/
     Transport/           IHidTransport (63-byte packets, no report ID)
     Session/             CommandRequest, SessionOptions, DeviceSession (single + paged reads)
     Backup/              ConfigReader, DeviceBackup model, BackupJson                [stage 2]
-    Commands/            typed write requests per feature                            [stage 3+]
-    Model/               editable profile models                                     [stage 3+]
-    Profiles/            JSON profile export/import + restore logic                  [stage 3+]
+    Commands/            LightingService + write packet builders (stage 3); typed write
+                         requests for keys / settings / macros / magnetic               [stage 4+]
+    Model/               editable profile models                                     [stage 4+]
+    Profiles/            JSON profile export/import + restore logic                  [stage 4+]
   Cidoo.Hid/             net8.0-windows                                       [implemented, stage 1]
     HidDeviceEnumerator  SetupAPI enumeration, usage page/usage filter, metadata via access=0
     HidDevice            CreateFile + overlapped ReadFile loop + overlapped WriteFile
     Native/              P/Invoke declarations
     HotplugWatcher.cs    Device arrival/removal notification                  [stage 7 / later]
-  Cidoo.Cli/             net8.0-windows, cidoo.exe                            [implemented, stages 1-2]
-    probe | info | dump | backup
+  Cidoo.Cli/             net8.0-windows, cidoo.exe                            [implemented, stages 1-3]
+    probe | info | dump | backup | light
   Cidoo.App/             net8.0-windows WPF (MVVM)                            [stage 7]
 tests/
-  Cidoo.Core.Tests/      xUnit: live-capture golden packets, session, parsers, backup JSON [75 tests]
+  Cidoo.Core.Tests/      xUnit: live-capture golden packets, session, parsers, services, JSON [83 tests]
 ```
 
 ### Data flow
@@ -82,6 +83,11 @@ Implemented details (stage 1):
   `IsPollRate`); per-key trigger reads abort after 3 consecutive failures if nothing succeeded.
 - Backup JSON (`docs/backup-format.md`) stores parsed fields, raw page packets per feature and a
   `transactions` list of every TX/RX packet (can be disabled).
+- Lighting writes (stage 3): `LightingService` reads config/modes, writes the full `0x07`/`0x08`
+  config packet (fire-and-forget, like the vendor app), reads/writes the 8 custom per-key colour
+  pages with per-page ACK on `0x09 [1]=layer` (falls back to fire-and-forget if the first ACK
+  times out), and the CLI verifies every write by reading it back. Writing per-key colours makes
+  the C80 switch the main light to mode `10` automatically.
 
 ## Safety rules
 
@@ -112,7 +118,7 @@ Fluent Design **in the style of Wintoys**, not a clone of its layout or assets:
 | 0 | Research docs, decoder tool, live probe | Handshake + product info read from the C80 | done |
 | 1 | `Cidoo.Hid` + `Cidoo.Core` session + CLI `info`/`dump` | CLI reproduces `docs/protocol.md` on the C80; 26 unit tests | **done** |
 | 2 | Read full config (lighting, keymap, macros, settings) into a backup | Backup round-trips; changes after a manual edit are captured | **done** — `cidoo backup`, 1.9 s, 448 packets, 75 tests |
-| 3 | Lighting writes (effects, per-key) | Change lighting from CLI, observe on device, persists after replug | planned |
+| 3 | Lighting writes (effects, per-key) | Change lighting from CLI, observe on device, persists after replug | **done (read-back)** — `cidoo light set`, `cidoo light perkey set`; 83 tests; original state restored. Replug persistence to be confirmed by hand |
 | 4 | Keymap / Fn / settings writes | Remap a key, press it, verify; restore from backup | planned |
 | 5 | Macros | Record and play a macro on hardware | planned |
 | 6 | Magnetic settings (dead band, rapid trigger, SOCD, calibration, poll rate, gamepad) | Read-modify-write round-trip + observable effect | planned |

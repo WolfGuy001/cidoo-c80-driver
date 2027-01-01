@@ -5,10 +5,10 @@
 An offline, native Windows control app for the **CIDOO C80** keyboard — a replacement for the
 vendor's browser-only WebHID configurator (`cidoo.illumipc.com`).
 
-> **Status:** stages 1–2 done — protocol core, raw Win32 HID transport, diagnostic CLI and a
-> full read-only configuration backup are implemented and verified on a real C80 over USB
-> (75 unit tests pass). Writes (lighting, keymap, macros, magnetic settings) and the WPF app
-> come next.
+> **Status:** stages 1–3 done — protocol core, raw Win32 HID transport, diagnostic CLI, full
+> read-only configuration backup and lighting writes (effect config + per-key colours) are
+> implemented and verified on a real C80 over USB (83 unit tests pass). Keymap/settings/macros,
+> magnetic settings and the WPF app come next.
 
 The keyboard is a standard USB HID device. Its vendor configurator is a web page that talks to the
 keyboard through WebHID, and the protocol is plain binary reports. Nothing in the device requires
@@ -67,9 +67,9 @@ vendor web app (not native, still depends on WebHID quirks and the obfuscated ve
 
 ```
 src/
-  Cidoo.Core/            net8.0 — protocol, commands, DeviceSession, backup reader, models
+  Cidoo.Core/            net8.0 — protocol codecs, DeviceSession, LightingService, backup reader
   Cidoo.Hid/             net8.0-windows — Win32 HID transport (SetupAPI + overlapped I/O)
-  Cidoo.Cli/             net8.0-windows — cidoo.exe: probe | info | dump | backup
+  Cidoo.Cli/             net8.0-windows — cidoo.exe: probe | info | dump | backup | light
   Cidoo.App/             WPF app (stage 7, not created yet)
 tests/
   Cidoo.Core.Tests/      xUnit tests (live-capture golden packets, session behaviour, backup JSON)
@@ -98,6 +98,7 @@ dotnet run --project src/Cidoo.Cli -- probe
 dotnet run --project src/Cidoo.Cli -- info
 dotnet run --project src/Cidoo.Cli -- dump
 dotnet run --project src/Cidoo.Cli -- backup
+dotnet run --project src/Cidoo.Cli -- light get
 ```
 
 `cidoo info` on a connected C80:
@@ -145,13 +146,32 @@ Notes: the C80 returns zeroes for keymap entries at firmware defaults (only over
 unused macro slots are all `0xFF`; the backup stores both parsed fields and the raw page packets so
 a future restore can write back exactly what was read.
 
+`cidoo light` — lighting read/write (each write is verified by reading the value back):
+
+```
+cidoo light get
+cidoo light set main --brightness 4 --speed 1 --fg FF8800 --bg 000000 --direction 0
+cidoo light perkey get --layer 0|1 [--all]
+cidoo light perkey set --layer 0 --index 12 --color FF0000 [--index 13 --color 00FF00 ...]
+cidoo light perkey set --layer 0 --fill 202020
+```
+
+- `light set <main|side>` is a read-modify-write: only the passed fields change; the CLI prints the
+  old config, the sent config and the read-back config (exit code 1 if read-back differs).
+- `light perkey set` is a read-modify-write of all 8 colour pages (132 keys): the device ACKs every
+  page; if ACKs are not supported the remaining pages are sent fire-and-forget.
+- Writing per-key colours makes the C80 switch the main light to mode `10` (custom per-key mode)
+  automatically; the side-light config is not touched. Write `light set main --mode <old mode>`
+  (e.g. `2`) to return to the previous effect.
+
 ## Roadmap
 
 - [x] **1. Core + CLI**: HID enumeration, session queue with matching/retries, handshake, product
   info, serial, raw packet dump.
 - [x] **2. Read & backup**: full configuration read (lighting, keymap, macros, advanced keys, SOCD,
   switch types, dead band, trigger settings, poll rate) into a JSON backup with raw packets.
-- [ ] **3. Lighting**: effect config (`0x07`/`0x08`), per-key RGB (`0x09`).
+- [x] **3. Lighting**: effect config (`0x07`/`0x08`) and per-key RGB (`0x09`), read-back verified
+  on the C80.
 - [ ] **4. Keys & settings**: remapping (`0x18`), Fn layer, Fn key state (`0x0E`), sleep timer and
   flags (`0x14`).
 - [ ] **5. Macros** (`0x19`).

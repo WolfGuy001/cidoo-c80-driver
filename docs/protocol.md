@@ -328,6 +328,59 @@ and *page* (each page repeats the 8-byte header; payload bytes from index 8 go t
 **Timing.** A complete read of every feature above (including all 132 trigger slots) takes about
 1.9 s on the C80 over USB and produces ~450 raw packets.
 
+### 3.14 Lighting writes verified on the C80
+
+**Effect config — `0x07` (main) / `0x08` (side), fire-and-forget.**
+
+```
+[0]    = 0x07 main | 0x08 side
+[1]    = 0x00
+[2..3] = 0x00
+[4]    = 0x0E (14 payload bytes)
+[5]    = mode
+[6]    = brightness
+[7]    = speed
+[8..10]  = foreground RGB
+[11..13] = background RGB
+[14]   = direction
+[15]   = fullColor
+[16]   = power
+[17]   = timer
+```
+
+The vendor app reads the current config, merges the change, writes the whole packet and does not
+wait for a response. Live: changing `brightness`/`speed` via `cidoo light set main` was read back
+identical immediately after 80 ms; restoring the original config behaved the same.
+
+**Custom per-key colours — `0x09`, 8 pages with ACK.**
+
+```
+[0]    = 0x09
+[1]    = layer index: 0 for L0, 1 for L1   (write uses 0/1; read uses 0x80/0x81)
+[2..3] = page (big-endian, 0..7)
+[4]    = byte count: 54 for pages 0..6, 18 for page 7
+[5..]  = RGB triples (132 keys = 396 bytes total)
+```
+
+- ACK: the device answers every page with a packet `0x09`, `packet[1] = layer index`, empty
+  payload. The vendor's `writePacketWithAck` waits up to 100 ms for the ACK per page and, if the
+  first ACK times out, sends the remaining pages fire-and-forget (and stops waiting for that
+  command family).
+- Live: the C80 acknowledged every page, all 8 pages were accepted and the read-back matched the
+  written colours.
+
+**Mode switch side effect (observed live).** Writing custom per-key colours automatically switches
+the main light to mode `10` — the custom per-key mode the vendor app appends to the main list
+because `isCustomLight` is set. In mode 10 the main config reads back as `brightness=4, speed=3,
+fg=FF0000, bg=000000, direction=0, fullColor=1, power=0, timer=0` on the tested unit; the side
+config is unchanged. Writing the main config back to the previous mode (`2`, brightness 1, speed 0,
+fg `FF00FF`, direction 4, fullColor 0) restores the original state; L0 and L1 colours are stored
+independently of the active mode.
+
+**Persistence.** Lighting writes are the same packets the vendor app sends (it does not poll the
+`isStoringData` flag after them). Read-back after every write is verified; persistence across a
+physical replug has not been machine-verified yet.
+
 ---
 
 ## 4. Command scheduling (what the vendor driver does) **[js]**
@@ -350,9 +403,11 @@ Our implementation reproduces this queue model, with explicit timeouts, cancella
 
 ## 5. Open questions (to pin during implementation)
 
-- Exact write payloads and save-to-flash semantics for lighting (`0x07`/`0x08`/`0x09`), keymap
-  (`0x18`), macros (`0x19`), advanced keys (`0x22`), SOCD (`0x24`), switch types (`0x25`),
-  dead band (`0x26`) and trigger settings (`0x21` sub-commands).
+- Exact write payloads and save-to-flash semantics for keymap (`0x18`), macros (`0x19`), advanced
+  keys (`0x22`), SOCD (`0x24`), switch types (`0x25`), dead band (`0x26`) and trigger settings
+  (`0x21` sub-commands).
+- Whether lighting writes survive a physical replug without an explicit storing wait (the vendor
+  app only polls the storing flag after keymap writes).
 - Whether commands differ in Bluetooth / 2.4 GHz modes (handshake `mode` byte `0x01` / `0x02`);
   sleep timer and preset-index query are expected to work there (untested — tested unit is wired USB).
 - Meaning of `packet[4] = 0x11` in the handshake response.
@@ -367,3 +422,4 @@ Our implementation reproduces this queue model, with explicit timeouts, cancella
 |---|---|---|
 | 2027-01-01 | `V3.22.00` | USB enumeration, handshake `0x01`, product info `0x0D` (pages 0 and 1), serial `0x15` — via `cidoo info` / `cidoo dump` (raw Win32 HID, no third-party libraries) |
 | 2027-01-01 | `V3.22.00` | Full read-only configuration backup (`cidoo backup`, 1.9 s, ~450 packets): lighting lists and configs (main + side), custom light L0/L1 (8 pages each), keymap default/Fn (10 pages each), Fn editability, 10 macro slots, advanced keys, SOCD data/power, switch types, dead band, trigger config, 132 per-key trigger slots, poll rate — all decoded and round-tripped in JSON |
+| 2027-01-01 | `V3.22.00` | Lighting writes: main config (`0x07`) via `cidoo light set main` and per-key colours (`0x09`, L0, 8 pages ACKed) via `cidoo light perkey set`; read-back matched after every write; per-key write switched main mode to 10 automatically; original state (config + L0 colours) restored and verified; side config untouched |
