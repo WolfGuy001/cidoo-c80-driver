@@ -7,6 +7,6 @@
     <Deterministic>true</Deterministic>
     <Authors>WolfGuy001</Authors>
     <Product>cidoo-c80-driver</Product>
-    <Version>0.5.0</Version>
+    <Version>0.6.0</Version>
   </PropertyGroup>
 </Project>

@@ -54,6 +54,8 @@ internal static class Program
             return await SettingsAsync(args.Skip(1).ToArray()).ConfigureAwait(false);
         if (command == "macros")
             return await MacrosAsync(args.Skip(1).ToArray()).ConfigureAwait(false);
+        if (command == "magnetic")
+            return await MagneticAsync(args.Skip(1).ToArray()).ConfigureAwait(false);
 
         var options = new Options(args.Skip(1));
 
@@ -1261,6 +1263,539 @@ internal static class Program
             """);
     }
 
+    private static async Task<int> MagneticAsync(string[] args)
+    {
+        if (args.Length == 0 || args[0] is "-h" or "--help" or "help")
+        {
+            PrintMagneticUsage();
+            return 0;
+        }
+
+        string group = args[0].ToLowerInvariant();
+        string[] rest = args.Skip(1).ToArray();
+        return group switch
+        {
+            "get" => await MagneticGetAsync(new Options(rest)).ConfigureAwait(false),
+            "trigger" => await MagneticTriggerAsync(rest).ConfigureAwait(false),
+            "deadband" => await MagneticDeadBandAsync(rest).ConfigureAwait(false),
+            "axis" => await MagneticAxisAsync(rest).ConfigureAwait(false),
+            "socd" => await MagneticSocdAsync(rest).ConfigureAwait(false),
+            _ => throw new CliUsageException($"Unknown magnetic group '{args[0]}'."),
+        };
+    }
+
+    private static async Task<int> MagneticGetAsync(Options options)
+    {
+        EnsureKnownOptions(options, "path", "vid", "pid");
+        HidDeviceInfo? target = FindTarget(options);
+        if (target is null)
+        {
+            PrintTargetNotFound();
+            return 1;
+        }
+
+        await using var device = new HidDevice(target);
+        await using var session = new DeviceSession(device);
+        await session.ConnectAsync().ConfigureAwait(false);
+        var magnetic = new MagneticService(session);
+
+        DeviceStatus status = await session.GetDeviceStatusAsync().ConfigureAwait(false);
+        TriggerConfigData config = await magnetic.GetTriggerConfigAsync(status.Capabilities.IsHighPrecision).ConfigureAwait(false);
+        Console.WriteLine($"Trigger config: unit={config.TriggerUnit} mm, minTravel={config.MinTravel} mm, maxTravel={config.MaxTravel} mm (raw unit={config.TriggerUnitRaw}, max={config.MaxTriggerTravelRaw}, min={config.MinTriggerTravelRaw})");
+
+        TriggerReadResult triggers = await magnetic.ReadAllTriggersAsync().ConfigureAwait(false);
+        Console.WriteLine($"Triggers: {triggers.Keys.Count} key(s) read, {triggers.FailedCount} failed{(triggers.AbortedEarly ? ", aborted early" : string.Empty)}");
+        foreach (var variant in GroupTriggers(triggers.Keys))
+            Console.WriteLine($"  {variant.Count,3} x mode={variant.Mode} travel={variant.Travel} interval1={variant.Interval1} interval2={variant.Interval2}");
+
+        List<DeadBandEntry> deadBand = await magnetic.GetDeadBandAsync().ConfigureAwait(false);
+        Console.WriteLine($"Dead band: {deadBand.Count} key(s), {deadBand.Count(e => e.Top != 0 || e.Bottom != 0)} non-zero");
+
+        List<AxisSwitch> axis = await magnetic.GetAxisAsync().ConfigureAwait(false);
+        Console.WriteLine($"Switch types: {axis.Count} key(s), {FormatSwitchCounts(axis)}");
+
+        (List<SocdConfig> configs, SocdPowerInfo? power) = await magnetic.GetSocdAsync().ConfigureAwait(false);
+        Console.WriteLine($"SOCD: {configs.Count} config(s), power={(power is null ? "n/a" : power.Power ? "on" : "off")}");
+        foreach (SocdConfig c in configs)
+            Console.WriteLine($"  #{c.Index}: state={c.State} model={c.Model} key1=0x{c.KeyCode1:X2} key2=0x{c.KeyCode2:X2}");
+        return 0;
+    }
+
+    private static async Task<int> MagneticTriggerAsync(string[] args)
+    {
+        if (args.Length == 0 || args[0] is "-h" or "--help" or "help")
+        {
+            PrintMagneticUsage();
+            return 0;
+        }
+
+        string action = args[0].ToLowerInvariant();
+        var options = new Options(args.Skip(1));
+        switch (action)
+        {
+            case "get":
+            {
+                EnsureKnownOptions(options, "path", "vid", "pid", "index", "all");
+                bool hasIndex = options.Has("index");
+                int index = hasIndex ? ParseKeyIndex(options.Get("index")) : -1;
+                HidDeviceInfo? target = FindTarget(options);
+                if (target is null) { PrintTargetNotFound(); return 1; }
+                await using var device = new HidDevice(target);
+                await using var session = new DeviceSession(device);
+                await session.ConnectAsync().ConfigureAwait(false);
+                var magnetic = new MagneticService(session);
+                if (hasIndex)
+                {
+                    TriggerKeyData key = await magnetic.GetTriggerKeyAsync(index).ConfigureAwait(false);
+                    Console.WriteLine($"Trigger key {index} ({C80KeyLayout.GetName(index)}): mode={key.Mode} travel={key.Travel} interval1={key.Interval1} interval2={key.Interval2}");
+                    return 0;
+                }
+                TriggerReadResult result = await magnetic.ReadAllTriggersAsync().ConfigureAwait(false);
+                Console.WriteLine($"Triggers: {result.Keys.Count} key(s) read, {result.FailedCount} failed");
+                if (options.Has("all"))
+                {
+                    foreach (TriggerKeyData k in result.Keys.OrderBy(k => k.Index))
+                        Console.WriteLine($"  key {k.Index,3} ({C80KeyLayout.GetName(k.Index),-8}): mode={k.Mode} travel={k.Travel} interval1={k.Interval1} interval2={k.Interval2}");
+                }
+                else
+                {
+                    foreach (var variant in GroupTriggers(result.Keys))
+                        Console.WriteLine($"  {variant.Count,3} x mode={variant.Mode} travel={variant.Travel} interval1={variant.Interval1} interval2={variant.Interval2}");
+                }
+                return 0;
+            }
+            case "set":
+            {
+                EnsureKnownOptions(options, "path", "vid", "pid", "index", "all", "mode", "travel", "interval1", "interval2");
+                var indices = new List<int>();
+                if (options.Has("all"))
+                {
+                    if (options.Has("index"))
+                        throw new CliUsageException("Use either --all or --index, not both.");
+                    for (int i = 0; i < TriggerPackets.KeyCount; i++)
+                        indices.Add(i);
+                }
+                else
+                {
+                    IReadOnlyList<string?> indexValues = options.GetAll("index");
+                    if (indexValues.Count == 0)
+                        throw new CliUsageException("Pass --all or at least one --index N.");
+                    foreach (string? value in indexValues)
+                        indices.Add(ParseKeyIndex(value));
+                }
+                byte mode = ParseRequiredByte(options, "mode");
+                int travel = ParseRequiredInt(options, "travel", 0, 65535);
+                int interval1 = ParseRequiredInt(options, "interval1", 0, 65535);
+                int interval2 = ParseRequiredInt(options, "interval2", 0, 65535);
+
+                HidDeviceInfo? target = FindTarget(options);
+                if (target is null) { PrintTargetNotFound(); return 1; }
+                await using var device = new HidDevice(target);
+                await using var session = new DeviceSession(device);
+                await session.ConnectAsync().ConfigureAwait(false);
+                var magnetic = new MagneticService(session);
+
+                var payload = indices.Select(i => new TriggerKeyData
+                {
+                    Index = i,
+                    Row = i / TriggerPackets.Columns,
+                    Col = i % TriggerPackets.Columns,
+                    Mode = mode,
+                    Travel = travel,
+                    Interval1 = interval1,
+                    Interval2 = interval2,
+                }).ToList();
+                await magnetic.SetTriggersAsync(payload).ConfigureAwait(false);
+                await Task.Delay(120).ConfigureAwait(false);
+
+                bool ok = true;
+                foreach (int i in indices)
+                {
+                    TriggerKeyData actual = await magnetic.GetTriggerKeyAsync(i).ConfigureAwait(false);
+                    if (actual.Mode != mode || actual.Travel != travel || actual.Interval1 != interval1 || actual.Interval2 != interval2)
+                    {
+                        ok = false;
+                        Console.WriteLine($"  MISMATCH key {i}: expected mode={mode} travel={travel} interval1={interval1} interval2={interval2}, read mode={actual.Mode} travel={actual.Travel} interval1={actual.Interval1} interval2={actual.Interval2}");
+                    }
+                }
+                Console.WriteLine($"Trigger set: {indices.Count} key(s) -> mode={mode} travel={travel} interval1={interval1} interval2={interval2}; read-back verified: {(ok ? "yes" : "no")}");
+                return ok ? 0 : 1;
+            }
+            case "reset":
+            {
+                EnsureKnownOptions(options, "path", "vid", "pid");
+                HidDeviceInfo? target = FindTarget(options);
+                if (target is null) { PrintTargetNotFound(); return 1; }
+                await using var device = new HidDevice(target);
+                await using var session = new DeviceSession(device);
+                await session.ConnectAsync().ConfigureAwait(false);
+                var magnetic = new MagneticService(session);
+                await magnetic.ResetTriggersAsync().ConfigureAwait(false);
+                await Task.Delay(150).ConfigureAwait(false);
+                TriggerReadResult result = await magnetic.ReadAllTriggersAsync().ConfigureAwait(false);
+                Console.WriteLine($"Triggers reset sent (0x21 [4]=0x18 [5]=0x06); read-back: {result.Keys.Count} key(s)");
+                foreach (var variant in GroupTriggers(result.Keys))
+                    Console.WriteLine($"  {variant.Count,3} x mode={variant.Mode} travel={variant.Travel} interval1={variant.Interval1} interval2={variant.Interval2}");
+                return 0;
+            }
+            default:
+                throw new CliUsageException($"Unknown magnetic trigger action '{args[0]}'.");
+        }
+    }
+
+    private static async Task<int> MagneticDeadBandAsync(string[] args)
+    {
+        if (args.Length == 0 || args[0] is "-h" or "--help" or "help")
+        {
+            PrintMagneticUsage();
+            return 0;
+        }
+
+        string action = args[0].ToLowerInvariant();
+        var options = new Options(args.Skip(1));
+        switch (action)
+        {
+            case "get":
+            {
+                EnsureKnownOptions(options, "path", "vid", "pid", "nonzero");
+                HidDeviceInfo? target = FindTarget(options);
+                if (target is null) { PrintTargetNotFound(); return 1; }
+                await using var device = new HidDevice(target);
+                await using var session = new DeviceSession(device);
+                await session.ConnectAsync().ConfigureAwait(false);
+                var magnetic = new MagneticService(session);
+                List<DeadBandEntry> entries = await magnetic.GetDeadBandAsync().ConfigureAwait(false);
+                Console.WriteLine($"Dead band: {entries.Count} key(s), {entries.Count(e => e.Top != 0 || e.Bottom != 0)} non-zero");
+                foreach (DeadBandEntry e in entries)
+                {
+                    if (!options.Has("nonzero") || e.Top != 0 || e.Bottom != 0)
+                    {
+                        if (options.Has("nonzero"))
+                            Console.WriteLine($"  key {e.Index,3} ({C80KeyLayout.GetName(e.Index),-8}): top={e.Top} bottom={e.Bottom}");
+                    }
+                }
+                return 0;
+            }
+            case "set":
+            {
+                EnsureKnownOptions(options, "path", "vid", "pid", "index", "top", "bottom");
+                int index = ParseKeyIndex(options.Get("index"));
+                byte top = ParseRequiredByte(options, "top");
+                byte bottom = ParseRequiredByte(options, "bottom");
+                HidDeviceInfo? target = FindTarget(options);
+                if (target is null) { PrintTargetNotFound(); return 1; }
+                await using var device = new HidDevice(target);
+                await using var session = new DeviceSession(device);
+                await session.ConnectAsync().ConfigureAwait(false);
+                var magnetic = new MagneticService(session);
+                List<DeadBandEntry> before = await magnetic.GetDeadBandAsync().ConfigureAwait(false);
+                byte[] bytes = MagneticService.BuildDeadBandBytes(before);
+                bytes[index * 2] = top;
+                bytes[index * 2 + 1] = bottom;
+                bool acked = await magnetic.SetDeadBandAsync(bytes).ConfigureAwait(false);
+                await Task.Delay(120).ConfigureAwait(false);
+                List<DeadBandEntry> after = await magnetic.GetDeadBandAsync().ConfigureAwait(false);
+                byte[] readBack = MagneticService.BuildDeadBandBytes(after);
+                bool verified = readBack.AsSpan().SequenceEqual(bytes);
+                DeadBandEntry? entry = after.FirstOrDefault(e => e.Index == index);
+                Console.WriteLine($"Dead band: wrote {DeadBandPackets.PageCount} page(s), device ack: {(acked ? "yes" : "no (fire-and-forget)")}");
+                Console.WriteLine($"  slot {index,3} ({C80KeyLayout.GetName(index)}): top={entry?.Top} bottom={entry?.Bottom}");
+                Console.WriteLine($"  read-back matches written 264-byte image: {(verified ? "yes" : "no")}");
+                return verified ? 0 : 1;
+            }
+            case "reset":
+            {
+                EnsureKnownOptions(options, "path", "vid", "pid");
+                HidDeviceInfo? target = FindTarget(options);
+                if (target is null) { PrintTargetNotFound(); return 1; }
+                await using var device = new HidDevice(target);
+                await using var session = new DeviceSession(device);
+                await session.ConnectAsync().ConfigureAwait(false);
+                var magnetic = new MagneticService(session);
+                byte[] zeros = new byte[DeadBandPackets.BandSize];
+                bool acked = await magnetic.SetDeadBandAsync(zeros).ConfigureAwait(false);
+                await Task.Delay(120).ConfigureAwait(false);
+                List<DeadBandEntry> after = await magnetic.GetDeadBandAsync().ConfigureAwait(false);
+                bool verified = MagneticService.BuildDeadBandBytes(after).AsSpan().SequenceEqual(zeros);
+                Console.WriteLine($"Dead band reset: wrote {DeadBandPackets.PageCount} zero page(s), device ack: {(acked ? "yes" : "no (fire-and-forget)")}, read-back all zero: {(verified ? "yes" : "no")}");
+                return verified ? 0 : 1;
+            }
+            default:
+                throw new CliUsageException($"Unknown magnetic deadband action '{args[0]}'.");
+        }
+    }
+
+    private static async Task<int> MagneticAxisAsync(string[] args)
+    {
+        if (args.Length == 0 || args[0] is "-h" or "--help" or "help")
+        {
+            PrintMagneticUsage();
+            return 0;
+        }
+
+        string action = args[0].ToLowerInvariant();
+        var options = new Options(args.Skip(1));
+        switch (action)
+        {
+            case "get":
+            {
+                EnsureKnownOptions(options, "path", "vid", "pid");
+                HidDeviceInfo? target = FindTarget(options);
+                if (target is null) { PrintTargetNotFound(); return 1; }
+                await using var device = new HidDevice(target);
+                await using var session = new DeviceSession(device);
+                await session.ConnectAsync().ConfigureAwait(false);
+                var magnetic = new MagneticService(session);
+                List<AxisSwitch> entries = await magnetic.GetAxisAsync().ConfigureAwait(false);
+                Console.WriteLine($"Switch types: {entries.Count} key(s), {FormatSwitchCounts(entries)}");
+                return 0;
+            }
+            case "set":
+            {
+                EnsureKnownOptions(options, "path", "vid", "pid", "all", "index", "switch");
+                var updates = new List<(int Index, byte Switch)>();
+                if (options.Has("all"))
+                {
+                    if (options.Has("index"))
+                        throw new CliUsageException("Use either --all or --index pairs, not both.");
+                    byte allSwitch = ParseRequiredByte(options, "switch");
+                    for (int i = 0; i < AxisPackets.KeyCount; i++)
+                        updates.Add((i, allSwitch));
+                }
+                else
+                {
+                    IReadOnlyList<string?> indexValues = options.GetAll("index");
+                    IReadOnlyList<string?> switchValues = options.GetAll("switch");
+                    if (indexValues.Count == 0 || indexValues.Count != switchValues.Count)
+                        throw new CliUsageException("Pass matching --index N --switch V pairs (or --all --switch V).");
+                    for (int i = 0; i < indexValues.Count; i++)
+                        updates.Add((ParseKeyIndex(indexValues[i]), ParseByteValue(switchValues[i] ?? string.Empty, "--switch")));
+                }
+
+                HidDeviceInfo? target = FindTarget(options);
+                if (target is null) { PrintTargetNotFound(); return 1; }
+                await using var device = new HidDevice(target);
+                await using var session = new DeviceSession(device);
+                await session.ConnectAsync().ConfigureAwait(false);
+                var magnetic = new MagneticService(session);
+                List<AxisSwitch> before = await magnetic.GetAxisAsync().ConfigureAwait(false);
+                var bytes = new byte[AxisPackets.KeyCount];
+                foreach (AxisSwitch entry in before)
+                {
+                    if (entry.Index >= 0 && entry.Index < bytes.Length)
+                        bytes[entry.Index] = entry.Switch;
+                }
+                foreach ((int index, byte switchValue) in updates)
+                    bytes[index] = switchValue;
+
+                bool acked = await magnetic.SetAxisAsync(bytes).ConfigureAwait(false);
+                await Task.Delay(120).ConfigureAwait(false);
+                List<AxisSwitch> after = await magnetic.GetAxisAsync().ConfigureAwait(false);
+                var readBack = new byte[AxisPackets.KeyCount];
+                foreach (AxisSwitch entry in after)
+                {
+                    if (entry.Index >= 0 && entry.Index < readBack.Length)
+                        readBack[entry.Index] = entry.Switch;
+                }
+                bool verified = readBack.AsSpan().SequenceEqual(bytes);
+                Console.WriteLine($"Switch types: wrote {AxisPackets.PageCount} page(s), device ack: {(acked ? "yes" : "no (fire-and-forget)")}");
+                foreach ((int index, byte switchValue) in updates.Take(16))
+                    Console.WriteLine($"  key {index,3} ({C80KeyLayout.GetName(index)}): 0x{switchValue:X2}");
+                if (updates.Count > 16)
+                    Console.WriteLine($"  ... and {updates.Count - 16} more key(s)");
+                Console.WriteLine($"  read-back: {FormatSwitchCounts(after)}, matches written image: {(verified ? "yes" : "no")}");
+                return verified ? 0 : 1;
+            }
+            default:
+                throw new CliUsageException($"Unknown magnetic axis action '{args[0]}'.");
+        }
+    }
+
+    private static async Task<int> MagneticSocdAsync(string[] args)
+    {
+        if (args.Length == 0 || args[0] is "-h" or "--help" or "help")
+        {
+            PrintMagneticUsage();
+            return 0;
+        }
+
+        string action = args[0].ToLowerInvariant();
+        switch (action)
+        {
+            case "get":
+            {
+                var options = new Options(args.Skip(1));
+                EnsureKnownOptions(options, "path", "vid", "pid");
+                HidDeviceInfo? target = FindTarget(options);
+                if (target is null) { PrintTargetNotFound(); return 1; }
+                await using var device = new HidDevice(target);
+                await using var session = new DeviceSession(device);
+                await session.ConnectAsync().ConfigureAwait(false);
+                var magnetic = new MagneticService(session);
+                (List<SocdConfig> configs, SocdPowerInfo? power) = await magnetic.GetSocdAsync().ConfigureAwait(false);
+                Console.WriteLine($"SOCD: {configs.Count} config(s), power={(power is null ? "n/a" : power.Power ? "on" : "off")}" +
+                                  (power is null ? string.Empty : $" (keyCode1=0x{power.KeyCode1:X2}, keyCode2=0x{power.KeyCode2:X2})"));
+                foreach (SocdConfig c in configs)
+                    Console.WriteLine($"  #{c.Index}: state={c.State} model={c.Model} key1=0x{c.KeyCode1:X2} key2=0x{c.KeyCode2:X2}");
+                return 0;
+            }
+            case "power":
+            {
+                if (args.Length < 2)
+                    throw new CliUsageException("Usage: cidoo magnetic socd power on|off");
+                bool value = args[1].ToLowerInvariant() switch
+                {
+                    "on" or "1" or "true" => true,
+                    "off" or "0" or "false" => false,
+                    _ => throw new CliUsageException($"Expected 'on' or 'off', got '{args[1]}'."),
+                };
+                var options = new Options(args.Skip(2));
+                EnsureKnownOptions(options, "path", "vid", "pid");
+                HidDeviceInfo? target = FindTarget(options);
+                if (target is null) { PrintTargetNotFound(); return 1; }
+                await using var device = new HidDevice(target);
+                await using var session = new DeviceSession(device);
+                await session.ConnectAsync().ConfigureAwait(false);
+                var magnetic = new MagneticService(session);
+                await magnetic.SetSocdPowerAsync(value).ConfigureAwait(false);
+                await Task.Delay(120).ConfigureAwait(false);
+                (_, SocdPowerInfo? power) = await magnetic.GetSocdAsync().ConfigureAwait(false);
+                bool verified = power is not null && power.Power == value;
+                Console.WriteLine($"SOCD power: sent {(value ? "on" : "off")}; read-back {(power is null ? "n/a" : power.Power ? "on" : "off")}; verified: {(verified ? "yes" : "no")}");
+                return verified ? 0 : 1;
+            }
+            case "set-config":
+            {
+                var options = new Options(args.Skip(1));
+                EnsureKnownOptions(options, "path", "vid", "pid", "index", "state", "model", "key1", "key2");
+                int index = ParseRequiredInt(options, "index", 0, SocdPackets.Pages * SocdPackets.EntriesPerPage - 1);
+                byte state = ParseRequiredByte(options, "state");
+                byte model = ParseRequiredByte(options, "model");
+                byte key1 = ResolveKeyCode(options.Get("key1") ?? throw new CliUsageException("--key1 is required."), "--key1");
+                byte key2 = ResolveKeyCode(options.Get("key2") ?? throw new CliUsageException("--key2 is required."), "--key2");
+                HidDeviceInfo? target = FindTarget(options);
+                if (target is null) { PrintTargetNotFound(); return 1; }
+                await using var device = new HidDevice(target);
+                await using var session = new DeviceSession(device);
+                await session.ConnectAsync().ConfigureAwait(false);
+                var magnetic = new MagneticService(session);
+                (List<SocdConfig> before, _) = await magnetic.GetSocdAsync().ConfigureAwait(false);
+                var entry = new SocdConfig { Index = index, State = state, Model = model, KeyCode1 = key1, KeyCode2 = key2 };
+                before.RemoveAll(c => c.Index == index);
+                before.Add(entry);
+                before.Sort((a, b) => a.Index.CompareTo(b.Index));
+                bool acked = await magnetic.SetSocdDataAsync(before).ConfigureAwait(false);
+                await Task.Delay(120).ConfigureAwait(false);
+                (List<SocdConfig> after, _) = await magnetic.GetSocdAsync().ConfigureAwait(false);
+                SocdConfig? saved = after.FirstOrDefault(c => c.Index == index);
+                bool verified = saved is not null && after.Count == before.Count
+                    && saved.State == state && saved.Model == model && saved.KeyCode1 == key1 && saved.KeyCode2 == key2
+                    && before.All(e => after.Any(a => a.Index == e.Index && a.State == e.State && a.Model == e.Model && a.KeyCode1 == e.KeyCode1 && a.KeyCode2 == e.KeyCode2));
+                Console.WriteLine($"SOCD config #{index}: wrote {SocdPackets.Pages} page(s), device ack: {(acked ? "yes" : "no (fire-and-forget)")}");
+                Console.WriteLine($"  sent: state={state} model={model} key1=0x{key1:X2} key2=0x{key2:X2}");
+                Console.WriteLine($"  read: {(saved is null ? "(missing)" : $"state={saved.State} model={saved.Model} key1=0x{saved.KeyCode1:X2} key2=0x{saved.KeyCode2:X2}")}; matches: {(verified ? "yes" : "no")}");
+                return verified ? 0 : 1;
+            }
+            case "clear-configs":
+            {
+                var options = new Options(args.Skip(1));
+                EnsureKnownOptions(options, "path", "vid", "pid");
+                HidDeviceInfo? target = FindTarget(options);
+                if (target is null) { PrintTargetNotFound(); return 1; }
+                await using var device = new HidDevice(target);
+                await using var session = new DeviceSession(device);
+                await session.ConnectAsync().ConfigureAwait(false);
+                var magnetic = new MagneticService(session);
+                bool acked = await magnetic.SetSocdDataAsync(Array.Empty<SocdConfig>()).ConfigureAwait(false);
+                await Task.Delay(120).ConfigureAwait(false);
+                (List<SocdConfig> after, _) = await magnetic.GetSocdAsync().ConfigureAwait(false);
+                bool verified = after.Count == 0;
+                Console.WriteLine($"SOCD configs cleared: wrote {SocdPackets.Pages} zero page(s), device ack: {(acked ? "yes" : "no (fire-and-forget)")}, read-back count={after.Count}; verified: {(verified ? "yes" : "no")}");
+                return verified ? 0 : 1;
+            }
+            default:
+                throw new CliUsageException($"Unknown magnetic socd action '{args[0]}'.");
+        }
+    }
+
+    private static List<(int Count, byte Mode, int Travel, int Interval1, int Interval2)> GroupTriggers(IEnumerable<TriggerKeyData> keys)
+    {
+        return keys
+            .GroupBy(k => (k.Mode, k.Travel, k.Interval1, k.Interval2))
+            .Select(g => (g.Count(), g.Key.Mode, g.Key.Travel, g.Key.Interval1, g.Key.Interval2))
+            .OrderByDescending(x => x.Item1)
+            .ToList();
+    }
+
+    private static string FormatSwitchCounts(IEnumerable<AxisSwitch> entries)
+    {
+        var counts = entries.GroupBy(e => e.Switch).OrderByDescending(g => g.Count())
+            .Select(g => $"0x{g.Key:X2} x{g.Count()}");
+        string text = string.Join(", ", counts);
+        return text.Length == 0 ? "(none)" : text;
+    }
+
+    private static byte ParseRequiredByte(Options options, string name)
+    {
+        string? value = options.Get(name);
+        if (string.IsNullOrWhiteSpace(value))
+            throw new CliUsageException($"--{name} is required.");
+        return ParseByteValue(value, "--" + name);
+    }
+
+    private static int ParseRequiredInt(Options options, string name, int min, int max)
+    {
+        string? value = options.Get(name);
+        if (string.IsNullOrWhiteSpace(value))
+            throw new CliUsageException($"--{name} is required.");
+        return ParseIntRange(value, "--" + name, min, max);
+    }
+
+    private static byte ResolveKeyCode(string value, string optionName)
+    {
+        string text = value.Trim();
+        if (C80KeyLayout.TryResolveKey(text, out _, out int usage))
+            return (byte)usage;
+        if (text.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            return ParseByteValue(text, optionName);
+        throw new CliUsageException($"{optionName} expects a C80 key name (e.g. A, F5) or a raw HID usage like 0x04, got '{value}'.");
+    }
+
+    private static void PrintMagneticUsage()
+    {
+        Console.WriteLine(
+            """
+            cidoo magnetic - magnetic switch settings, dead band, switch types, SOCD
+
+            Usage:
+              cidoo magnetic get
+                  Summary: trigger config, trigger variants, dead band, switch types, SOCD.
+
+              cidoo magnetic trigger get [--index N] [--all]
+              cidoo magnetic trigger set (--all | --index N [--index N ...]) --mode M --travel T --interval1 I --interval2 J
+              cidoo magnetic trigger reset
+                  Per-key trigger settings (0x21 [4]=0x18 sub 0x04/0x05/0x06). Values are raw 16-bit
+                  units from the trigger config (unit 0.01 mm on the C80: travel 170 = 1.70 mm).
+                  set sends one packet for the keys and verifies each key's read-back.
+
+              cidoo magnetic deadband get [--nonzero]
+              cidoo magnetic deadband set --index N --top T --bottom B
+              cidoo magnetic deadband reset
+                  Dead band image (0x26, 264 bytes, 5 pages with ACK), read-back verified.
+
+              cidoo magnetic axis get
+              cidoo magnetic axis set (--all --switch V | --index N --switch V [--index N --switch V ...])
+                  Switch type per key (0x25, 132 bytes, 3 pages with ACK), read-back verified.
+
+              cidoo magnetic socd get
+              cidoo magnetic socd power on|off
+              cidoo magnetic socd set-config --index N --state S --model M --key1 K1 --key2 K2
+              cidoo magnetic socd clear-configs
+                  SOCD data (0x24, 2 pages of 10 entries) and power switch; key1/key2 accept C80 key
+                  names or raw HID usages (0xNN).
+            """);
+    }
+
     private static void PrintLightUsage()
     {
         Console.WriteLine(
@@ -1317,6 +1852,9 @@ internal static class Program
 
               cidoo macros ... (run 'cidoo macros --help')
                   Read or write macro slots: get / set / bind / clear.
+
+              cidoo magnetic ... (run 'cidoo magnetic --help')
+                  Trigger settings, dead band, switch types and SOCD.
             """);
     }
 
