@@ -6,7 +6,7 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <Deterministic>true</Deterministic>
     <Authors>WolfGuy001</Authors>
-    <Product>cidoo-c80-driver</Product>
-    <Version>0.6.0</Version>
+    <Product>OpenCidoo</Product>
+    <Version>0.7.0</Version>
   </PropertyGroup>
 </Project>

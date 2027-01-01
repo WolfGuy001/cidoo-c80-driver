@@ -1,0 +1,72 @@
+<UserControl x:Class="OpenCidoo.App.Views.MacrosView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:infra="clr-namespace:OpenCidoo.App.Infrastructure">
+    <StackPanel>
+        <TextBlock Style="{StaticResource PageTitle}" Text="{Binding Title}" />
+        <TextBlock Style="{StaticResource PageSubtitle}" Text="{Binding Subtitle}" />
+
+        <Border Style="{StaticResource Card}" Margin="0,16,0,0">
+            <StackPanel>
+                <TextBlock Style="{StaticResource SectionTitle}" Text="{Binding [macros.section], Source={x:Static infra:Localization.Current}}" />
+                <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                    <ComboBox Style="{StaticResource InputCombo}" Width="220" ItemsSource="{Binding Slots}"
+                              SelectedItem="{Binding SelectedSlot}" DisplayMemberPath="Label" />
+                    <Button Style="{StaticResource AccentButton}" Content="{Binding [macros.save], Source={x:Static infra:Localization.Current}}" Command="{Binding SaveCommand}" Margin="10,0,0,0" />
+                    <Button Style="{StaticResource SubtleButton}" Content="{Binding [macros.clear], Source={x:Static infra:Localization.Current}}" Command="{Binding ClearCommand}" Margin="8,0,0,0" />
+                    <Button Style="{StaticResource SubtleButton}" Content="{Binding [macros.add_step], Source={x:Static infra:Localization.Current}}" Command="{Binding AddStepCommand}" Margin="8,0,0,0" />
+                </StackPanel>
+
+                <TextBlock Style="{StaticResource Caption}" Margin="0,12,0,8" Text="{Binding MacroSummary}" />
+
+                <ItemsControl ItemsSource="{Binding Steps}">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Grid Margin="0,0,0,6">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="150" />
+                                    <ColumnDefinition Width="160" />
+                                    <ColumnDefinition Width="120" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <ComboBox Style="{StaticResource InputCombo}"
+                                          ItemsSource="{Binding DataContext.StepKeys, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                          SelectedItem="{Binding Key}" DisplayMemberPath="Name" />
+                                <ComboBox Grid.Column="1" Margin="8,0,0,0" Style="{StaticResource InputCombo}"
+                                          ItemsSource="{Binding DataContext.States, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                          SelectedItem="{Binding State}" DisplayMemberPath="Label" />
+                                <TextBox Grid.Column="2" Margin="8,0,0,0" Style="{StaticResource InputBox}"
+                                         Text="{Binding DelayText, UpdateSourceTrigger=PropertyChanged}"
+                                         ToolTip="{Binding [macros.delay_tip], Source={x:Static infra:Localization.Current}}" />
+                                <Button Grid.Column="3" Margin="8,0,0,0" HorizontalAlignment="Left" Style="{StaticResource SubtleButton}"
+                                        Content="{Binding [macros.remove], Source={x:Static infra:Localization.Current}}"
+                                        Command="{Binding DataContext.RemoveStepCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                        CommandParameter="{Binding}" />
+                            </Grid>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+
+                <TextBlock Style="{StaticResource Caption}" Margin="0,8,0,0"
+                           Text="{Binding [macros.steps_hint], Source={x:Static infra:Localization.Current}}" />
+            </StackPanel>
+        </Border>
+
+        <Border Style="{StaticResource Card}" Margin="0,14,0,0">
+            <StackPanel>
+                <TextBlock Style="{StaticResource SectionTitle}" Text="{Binding [macros.bind_title], Source={x:Static infra:Localization.Current}}" />
+                <TextBlock Style="{StaticResource Caption}" Margin="0,3,0,12"
+                           Text="{Binding [macros.bind_desc], Source={x:Static infra:Localization.Current}}" />
+                <StackPanel Orientation="Horizontal">
+                    <ComboBox Style="{StaticResource InputCombo}" Width="150" ItemsSource="{Binding BindLayers}"
+                              SelectedItem="{Binding BindLayer}" DisplayMemberPath="Label" />
+                    <ComboBox Style="{StaticResource InputCombo}" Width="150" Margin="8,0,0,0" ItemsSource="{Binding BindKeys}"
+                              SelectedItem="{Binding BindKey}" DisplayMemberPath="Name" />
+                    <Button Style="{StaticResource AccentButton}" Content="{Binding [macros.bind_button], Source={x:Static infra:Localization.Current}}" Command="{Binding BindCommand}" Margin="8,0,0,0" />
+                </StackPanel>
+            </StackPanel>
+        </Border>
+
+        <TextBlock Style="{StaticResource StatusText}" Text="{Binding StatusMessage}" />
+    </StackPanel>
+</UserControl>
