@@ -1,15 +1,15 @@
 # Backup format (schema v1)
 
-[English](backup-format.md) | [Русский](backup-format.ru.md)
+[English](backup-format.md) | [Русский](backup-format.ru.md) | [中文](backup-format.zh.md)
 
-`cidoo backup` writes a UTF-8 JSON file (camelCase properties, pretty-printed). It is a read-only
+`opencidoo backup` writes a UTF-8 JSON file (camelCase properties, pretty-printed). It is a read-only
 snapshot of the keyboard configuration; schema version is `1`.
 
 | Field | Contents |
 |---|---|
 | `schemaVersion` | `1` |
 | `capturedAt` | Local time with UTC offset (ISO 8601) |
-| `toolVersion` | Version of `Cidoo.Core` that produced the file |
+| `toolVersion` | Version of `OpenCidoo.Core` that produced the file |
 | `identity` | `vendorId`, `productId`, `hidProductName`, `productInfoRaw`, `productInfoFields[]`, `product`, `firmware`, `buildTimestamp`, `serialNumber`, `mode`, `batteryStatus`, `batteryPercent`, `triMode`, `supportDataHex`, `capabilities[]` |
 | `lighting.main`, `lighting.side` | `modesReceived`, `modes[]`, `maxSpeed`, `maxBrightness`, `rawModesPacketHex`, `configReceived`, `config { mode, brightness, speed, foreground {r,g,b}, background {r,g,b}, direction, fullColor, power, timer }`, `rawConfigPacketHex` |
 | `lighting.customLight` | `currentLayer`, `rawNumberPacketHex`, `layers[]`: `{ layer, pageCount, complete, colors[{index,r,g,b}], rawPagesHex[] }` for L0 and L1 |
@@ -21,7 +21,7 @@ snapshot of the keyboard configuration; schema version is `1`.
 | `axis` | `received`, `pageCount`, `entries[{index,switch}]`, `rawPagesHex[]` |
 | `deadBand` | `received`, `pageCount`, `entries[{index,top,bottom}]`, `rawPagesHex[]` |
 | `triggers` | `config {triggerUnitRaw,maxTriggerTravelRaw,minTriggerTravelRaw,triggerUnit,minTravel,maxTravel}`, `rawConfigPacketHex`, `keyCount`, `failedCount`, `abortedEarly`, `keys[{index,row,col,mode,travel,interval1,interval2}]` |
-| `settings` | `pollRate`, `pollRateHz`, `rawPollRatePacketHex`, `sleepTimer {sleepSeconds,standbySeconds}` (omitted on USB), `rawSleepTimerPacketHex`, `locks {lockWin,lockShiftTab,lockAltF4,lockAltTab,superPerformanceMode,supportsSuperPerformance,is6KeyMode}` |
+| `settings` | `pollRate`, `pollRateHz`, `rawPollRatePacketHex`, `sleepTimer {sleepSeconds,standbySeconds}` (omitted on USB), `rawSleepTimerPacketHex`, `locks {lockWin,lockShiftTab,lockAltF4,lockAltTab,superPerformanceMode,supportsSuperPerformance,is6KeyMode}`, `gamePadMode` (derived from the product id: `0xC366` → 1, `0xC367` → 2, otherwise 0; write-only on the device) |
 | `transactions[]` | Every packet in order: `{ "direction": "TX" \| "RX", "hex": "01 00 ..." }`; omitted with `--no-trace` |
 
 ## Conventions
@@ -36,5 +36,31 @@ snapshot of the keyboard configuration; schema version is `1`.
   the raw response is still kept in `rawSleepTimerPacketHex`.
 - `--no-triggers` skips the 132 per-key trigger reads (`keys` is empty, `keyCount` is 0, the trigger
   config is still read). `--no-trace` drops `transactions` from the file.
-- `BackupJson.Deserialize` in `Cidoo.Core.Backup` reads the same schema back into `DeviceBackup`
+- `BackupJson.Deserialize` in `OpenCidoo.Core.Backup` reads the same schema back into `DeviceBackup`
   (covered by unit tests).
+
+## Restoring from a backup
+
+`opencidoo restore --in file.json` (and the **Restore from backup…** button on the Device page of
+the desktop app) parses the file with `BackupJson.Deserialize` and hands it to `ConfigRestorer`.
+The following sections are written:
+
+| Section | Written | Verified by |
+|---|---|---|
+| `lighting` | main and side configs (`0x07`/`0x08`), per-key colours of layers L0 and L1 (`0x09`) | reading the configs and colour pages back |
+| `keymap` | default and Fn layers (`0x18`), 10 pages each | reading the layers back |
+| `macros` | all 10 slots (`0x19`) | reading the slots back |
+| `socd` | SOCD configs and power (`0x24`) | reading back |
+| `axis` | switch types (`0x25`) | reading back (the firmware may normalise a code, e.g. `0x14` → `0x07`) |
+| `deadband` | dead band (`0x26`) | reading back |
+| `triggers` | all 132 trigger slots (`0x21` [4]=`0x18`) | reading each key back |
+| `settings` | lock flags (`0x14`), poll rate (`0x21` sub `0x09`), gamepad mode (`0x14` [1]=`0x03` [4]=`0x01`) | flags via handshake, poll rate by read-back; gamepad mode is not readable (reported as sent) |
+
+- Sections can be skipped: in the CLI with `--no-lighting`, `--no-keymap`, `--no-macros`,
+  `--no-triggers`; in the API `RestoreOptions` also has `RestoreSocd`, `RestoreAxis`,
+  `RestoreDeadBand` and `RestoreSettings`.
+- Writes go through the normal services (`LightingService`, `KeymapService`, ...), so each section
+  is ACKed and flash-waited where applicable.
+- The bootloader / firmware (`0x0B`) is never touched by a restore.
+- `gamePadMode` is the only settings field the firmware does not report on read; it is restored by
+  writing and cannot be verified by reading back.

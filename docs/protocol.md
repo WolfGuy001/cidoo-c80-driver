@@ -1,6 +1,6 @@
 # CIDOO C80 HID protocol
 
-[English](protocol.md) | [Русский](protocol.ru.md)
+[English](protocol.md) | [Русский](protocol.ru.md) | [中文](protocol.zh.md)
 
 Reconstructed from the vendor's online configurator (`cidoo.illumipc.com`, `app.js`) and verified
 against live traffic on a CIDOO C80 (USB, firmware `V3.22.00`, product string `QK75EHEARGB`).
@@ -240,6 +240,7 @@ Write packets seen in the app (63 bytes):
 | Write flags | `[0]=0x14, [4]=0x01, [0xC]=lockWin, [0xD]=lockShiftTab, [0xE]=lockAltF4, [0xF]=lockAltTab, [0x11]=superPerformance, [0x12]=is6Key` |
 | Reset keyboard | `[0]=0x14, [4]=0x01, [5]=0x01` |
 | Factory reset | `[0]=0x14, [1]=0x02` |
+| Gamepad mode | `[0]=0x14, [1]=0x03, [4]=0x01, [5]=mode` (0 keyboard, 1/2 gamepad firmware; write-only, current mode derived from the gamepad PID `0xC366`/`0xC367`) |
 
 ### 3.9 Key remapping — `0x18` **[js]**
 
@@ -349,7 +350,7 @@ and *page* (each page repeats the 8-byte header; payload bytes from index 8 go t
 ```
 
 The vendor app reads the current config, merges the change, writes the whole packet and does not
-wait for a response. Live: changing `brightness`/`speed` via `cidoo light set main` was read back
+wait for a response. Live: changing `brightness`/`speed` via `opencidoo light set main` was read back
 identical immediately after 80 ms; restoring the original config behaved the same.
 
 **Custom per-key colours — `0x09`, 8 pages with ACK.**
@@ -417,7 +418,7 @@ gamepad keys.
 with a per-product layout JSON (`config/keys/<product>.json`, e.g. `QK75EHEARGB.json` served by the
 site). It describes 82 physical keys on the 6 x 22 matrix: e.g. Esc = 0, F1 = 2, Del = 14, knob = 15,
 `` `~ `` = 22, Back = 36, Tab = 44, A = 68, Enter = 80, L-Shift = 88, Z = 90, Space = 116, L-Win =
-111, Fn = 121 (the only Fn-editable key per `0x0E`), arrows = 123–125. `Cidoo.Core.Model.C80KeyLayout`
+111, Fn = 121 (the only Fn-editable key per `0x0E`), arrows = 123–125. `OpenCidoo.Core.Model.C80KeyLayout`
 embeds the 80 keys that emit standard HID usages.
 
 **Lock flags — `0x14` sub-command `0x01`, fire-and-forget.**
@@ -429,7 +430,7 @@ embeds the 80 keys that emit standard HID usages.
 [0x11] = superPerformance   [0x12] = is6Key
 ```
 
-- Live: toggling `lockWin` 1 → 0 → 1 via `cidoo settings set --lock-win` and re-reading the
+- Live: toggling `lockWin` 1 → 0 → 1 via `opencidoo settings set --lock-win` and re-reading the
   handshake showed the new values immediately (and back again). `superPerformance` is not
   supported on the C80 (`isSupportSuperPerformance = false`); `is6Key` gating is `isAllAnd6KeySwitch`.
 
@@ -549,10 +550,32 @@ power write: [1]=0x03, [4]=0x01, [5]=power (fire-and-forget)
   `clear-configs` (zero pages) → read-back 0 configs; power `on` → read-back on; power `off` →
   read-back off. Final device state matched the pre-test backup.
 
-**Not implemented (documented only).** Calibration / ADC / trigger-test sub-commands
-(`0x21 [4]=0x18 [5]=0x02/0x03/0x07..0x10`), advanced key writes (`0x22`) and gamepad mode write
-(`0x14 [1]=0x03`) are not exposed by the CLI yet; calibration has hardware side effects and is
-deliberately left out until it is needed.
+**Implemented in 0.7.0 (trigger-test mode, gamepad mode).** The trigger-test open packet
+`0x21 [4]=0x18 [5]=0x02` carries 22 column bitmasks at `[6..27]` (bit = row) selecting the physical
+keys to monitor; leaving the test is `0x21 [4]=0x18 [5]=0x03`. While the test is active the keyboard
+streams unsolicited travel events `0x21` with `packet[5]=0x01`, row at `[6]`, column at `[7]` and
+travel at `[8..9]` little-endian (`index = row * 22 + col`). Gamepad mode write
+`0x14 [1]=0x03 [4]=0x01 [5]=mode` is also exposed; it is write-only on the C80 (the mode is derived
+from the USB product id instead). `.NET`: `TriggerPackets.CreateTestOpenPacket/CreateTestClosePacket`,
+`TriggerParser.TryParseTriggerEvent`, `SettingsPackets.CreateGamePadModeWritePacket`.
+
+**Not implemented (documented only).** Calibration / ADC sub-commands
+(`0x21 [4]=0x18 [5]=0x07..0x10`) and advanced key writes (`0x22`) are not exposed yet; calibration
+has hardware side effects and is deliberately left out until it is needed.
+
+### 3.18 Trigger-test events, gamepad mode and restore verified on the C80 (0.7.0)
+
+- Trigger test (the "key test" / "прозвонка" page): `0x21 [4]=0x18 [5]=0x02` with 22 column bitmasks
+  (`[6..27]`, bit = row) entered test mode; the keyboard then streamed `0x21 [5]=0x01` travel events
+  for pressed keys (row `[6]`, col `[7]`, travel LE `[8..9]`). `0x21 [4]=0x18 [5]=0x03` left the mode
+  and normal typing returned immediately. No configuration is changed by the test.
+- Gamepad mode: `0x14 [1]=0x03 [4]=0x01 [5]=0` sent and acknowledged; the C80 only reports mode 0
+  (product `QK75EHEARGB`), non-zero modes are not verified on this hardware and correspond to the
+  gamepad PIDs `0xC366`/`0xC367`. The setting is write-only (not readable back).
+- Restore: `opencidoo restore --in backup.json` wrote all sections (lighting main/side + per-key
+  L0/L1, keymap default/Fn, 10 macros, SOCD, switch types, dead band, 132 triggers, lock flags,
+  poll rate, gamepad mode) and verified each by read-back. Live on a backup of the 46-key heart
+  motif: every section reported `verified` and the per-key layer read back 46 keys.
 
 ---
 
@@ -576,9 +599,8 @@ Our implementation reproduces this queue model, with explicit timeouts, cancella
 
 ## 5. Open questions (to pin during implementation)
 
-- Advanced key writes (`0x22`), calibration / ADC / trigger-test sub-commands
-  (`0x21 [4]=0x18 [5]=0x02/0x03/0x07..0x10`) and gamepad mode write (`0x14 [1]=0x03`): payloads
-  known from the vendor app, not implemented in the CLI yet.
+- Advanced key writes (`0x22`) and calibration / ADC sub-commands (`0x21 [4]=0x18 [5]=0x07..0x10`):
+  payloads known from the vendor app, not implemented in the CLI yet.
 - Switch type code table: the C80 normalised a written `0x14` to `0x07`; the full mapping and
   the effect of each switch type on actuation are not documented yet (factory value is `0x13`).
 - Macro delay-field semantics (delay before vs. after a step) and physical execution of a bound
@@ -597,7 +619,8 @@ Our implementation reproduces this queue model, with explicit timeouts, cancella
 - Whether commands differ in Bluetooth / 2.4 GHz modes (handshake `mode` byte `0x01` / `0x02`);
   sleep timer and preset-index query are expected to work there (untested — tested unit is wired USB).
 - Meaning of `packet[4] = 0x11` in the handshake response.
-- Full `0x21` sub-command map (calibration sequence, ADC test, trigger test `0x02`/`0x03`, etc.).
+- Full `0x21` sub-command map for calibration and ADC (`0x02`/`0x03` trigger-test open/close and the
+  event format are known, see 3.17).
 - Source of the default keymap/layout metadata (vendor layout JSON is not stored on the device) —
   needed for the UI key names/positions.
 - Bootloader / firmware update flow (`0x0B`) — documented only for completeness, not implemented.
@@ -606,9 +629,10 @@ Our implementation reproduces this queue model, with explicit timeouts, cancella
 
 | Date | Firmware | What was checked |
 |---|---|---|
-| 2027-01-01 | `V3.22.00` | USB enumeration, handshake `0x01`, product info `0x0D` (pages 0 and 1), serial `0x15` — via `cidoo info` / `cidoo dump` (raw Win32 HID, no third-party libraries) |
-| 2027-01-01 | `V3.22.00` | Full read-only configuration backup (`cidoo backup`, 1.9 s, ~450 packets): lighting lists and configs (main + side), custom light L0/L1 (8 pages each), keymap default/Fn (10 pages each), Fn editability, 10 macro slots, advanced keys, SOCD data/power, switch types, dead band, trigger config, 132 per-key trigger slots, poll rate — all decoded and round-tripped in JSON |
-| 2027-01-01 | `V3.22.00` | Lighting writes: main config (`0x07`) via `cidoo light set main` and per-key colours (`0x09`, L0, 8 pages ACKed) via `cidoo light perkey set`; read-back matched after every write; per-key write switched main mode to 10 automatically; original state (config + L0 colours) restored and verified; side config untouched |
-| 2027-01-01 | `V3.22.00` | Keymap and settings writes: default layer slot 68 (A) → B and Fn layer slot 69 (S) → C via `cidoo keys set` (10 pages ACKed per layer, storing flag polled, read-back matched), both cleared back to empty; lockWin toggled 1 → 0 → 1 with handshake verification; poll rate 8 → 4 → 8 with read-back verification; original state restored |
-| 2027-01-01 | `V3.22.00` | Macro writes: slot 0 with steps `B down delay 30, B up delay 10` via `cidoo macros set` (5 pages ACKed, read-back matched), bound to default key slot 68 (A) via `cidoo macros bind` (keymap read-back `code1=0x10 hid=0x04 code3=0x00`), unbound with `cidoo keys clear`, macro slot cleared with `cidoo macros clear` (delMacroValue + zero image, read-back unassigned); original state restored |
+| 2027-01-01 | `V3.22.00` | USB enumeration, handshake `0x01`, product info `0x0D` (pages 0 and 1), serial `0x15` — via `opencidoo info` / `opencidoo dump` (raw Win32 HID, no third-party libraries) |
+| 2027-01-01 | `V3.22.00` | Full read-only configuration backup (`opencidoo backup`, 1.9 s, ~450 packets): lighting lists and configs (main + side), custom light L0/L1 (8 pages each), keymap default/Fn (10 pages each), Fn editability, 10 macro slots, advanced keys, SOCD data/power, switch types, dead band, trigger config, 132 per-key trigger slots, poll rate — all decoded and round-tripped in JSON |
+| 2027-01-01 | `V3.22.00` | Lighting writes: main config (`0x07`) via `opencidoo light set main` and per-key colours (`0x09`, L0, 8 pages ACKed) via `opencidoo light perkey set`; read-back matched after every write; per-key write switched main mode to 10 automatically; original state (config + L0 colours) restored and verified; side config untouched |
+| 2027-01-01 | `V3.22.00` | Keymap and settings writes: default layer slot 68 (A) → B and Fn layer slot 69 (S) → C via `opencidoo keys set` (10 pages ACKed per layer, storing flag polled, read-back matched), both cleared back to empty; lockWin toggled 1 → 0 → 1 with handshake verification; poll rate 8 → 4 → 8 with read-back verification; original state restored |
+| 2027-01-01 | `V3.22.00` | Macro writes: slot 0 with steps `B down delay 30, B up delay 10` via `opencidoo macros set` (5 pages ACKed, read-back matched), bound to default key slot 68 (A) via `opencidoo macros bind` (keymap read-back `code1=0x10 hid=0x04 code3=0x00`), unbound with `opencidoo keys clear`, macro slot cleared with `opencidoo macros clear` (delMacroValue + zero image, read-back unassigned); original state restored |
 | 2027-01-01 | `V3.22.00` | Magnetic settings: trigger key 68 travel 170 → 200 → 170 (read-back verified each step) and `trigger reset` (all 132 keys back to defaults); dead band key 68 top=5 bottom=7 → read-back matched 264-byte image → zero reset; axis key 68 0x14 normalised to 0x07 by firmware, restored 0x13; SOCD config #0 written/read back, cleared, power on/off read back; final state equals pre-test backup |
+| 2027-01-01 | `V3.22.00` | 0.7.0: trigger-test mode `0x21 [4]=0x18 [5]=0x02/0x03` open/close live, unsolicited `0x21 [5]=0x01` travel events parsed; gamepad mode `0x14 [1]=0x03 [4]=0x01 [5]=0` acknowledged (write-only); `opencidoo restore --in` of the 46-key heart backup verified every section by read-back (lighting, keymap, macros, SOCD, axis, dead band, 132 triggers, settings) |

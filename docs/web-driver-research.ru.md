@@ -1,6 +1,6 @@
 # Как устроен официальный онлайн-драйвер
 
-[English](web-driver-research.md) | [Русский](web-driver-research.ru.md)
+[English](web-driver-research.md) | [Русский](web-driver-research.ru.md) | [中文](web-driver-research.zh.md)
 
 Заметки по анализу `https://cidoo.illumipc.com/` (конфигуратор, на который ведёт ссылка с
 `cidootech.com/blogs/software/cidoo-c80-driver`).

@@ -1,10 +1,14 @@
 # Architecture
 
-[English](architecture.md) | [Русский](architecture.ru.md)
+[English](architecture.md) | [Русский](architecture.ru.md) | [中文](architecture.zh.md)
 
-Status: stack decided (C# / .NET 8, WPF, raw Win32 HID). Stages 1–7 (Core + Hid + CLI, full
-read-only configuration backup, lighting/keymap/settings/macro/magnetic writes, WPF desktop app)
-are implemented and verified on a real C80; firmware/bootloader is out of scope.
+Status: **OpenCidoo 0.7.0** — C# 12 / .NET 8, WPF, raw Win32 HID. Stages 1–7 (Core + Hid + CLI,
+full read-only configuration backup and restore, lighting/keymap/settings/macro/magnetic writes,
+WPF desktop app with EN/RU/ZH localization) are implemented and verified on a real C80;
+firmware/bootloader is out of scope.
+
+> **Supported devices for now:** only the **CIDOO C80** (USB VID `0x2E3C` / PID `0xC368`). Other
+> devices are planned for later releases.
 
 ## Principles
 
@@ -21,32 +25,34 @@ are implemented and verified on a real C80; firmware/bootloader is out of scope.
 
 ```
 src/
-  Cidoo.Core/            net8.0, no Win32/UI dependencies                     [implemented, stages 1-2]
+  OpenCidoo.Core/            net8.0, no Win32/UI dependencies                     [implemented, stages 1-2]
     Protocol/            Packet, CommandId, parsers for status, product info, lighting,
                          keymap, custom light, macros, SOCD, axis, dead band, advanced keys,
                          trigger config / per-key data, poll rate, sleep timer
     Transport/           IHidTransport (63-byte packets, no report ID)
     Session/             CommandRequest, SessionOptions, DeviceSession (single + paged reads)
-    Backup/              ConfigReader, DeviceBackup model, BackupJson                [stage 2]
+    Backup/              ConfigReader, ConfigRestorer, DeviceBackup model, BackupJson
     Commands/            LightingService (stage 3), KeymapService + SettingsService + StoringWaiter
                          (stage 4), MacroService (stage 5), MagneticService: triggers, dead band,
-                         axis/switch types, SOCD (stage 6)                                      [done]
-    Model/               C80KeyLayout (82 physical keys -> 132 slots) + profile models       [stage 7]
-    Profiles/            JSON profile export/import + restore logic                          [stage 7]
-  Cidoo.Hid/             net8.0-windows                                       [implemented, stage 1]
+                         axis/switch types, SOCD, trigger-test mode (stage 6)              [done]
+    Model/               C80KeyLayout (82 physical keys -> 132 slots)                       [stage 7]
+  OpenCidoo.Hid/             net8.0-windows                                       [implemented, stage 1]
     HidDeviceEnumerator  SetupAPI enumeration, usage page/usage filter, metadata via access=0
     HidDevice            CreateFile + overlapped ReadFile loop + overlapped WriteFile
     Native/              P/Invoke declarations
-    HotplugWatcher.cs    Device arrival/removal notification                  [stage 7 / later]
-  Cidoo.Cli/             net8.0-windows, cidoo.exe                            [implemented, stages 1-6]
-    probe | info | dump | backup | light | keys | settings | macros | magnetic
-  Cidoo.App/             net8.0-windows WPF (MVVM)                            [implemented, stage 7]
-    MainWindow + Views (Device, Lighting, Keys, Macros, Magnetic, Settings, About)
-    ViewModels (one per page, DeviceService with one serialized session)
-    Themes/Light.xaml, Themes/Dark.xaml, Themes/Styles.xaml (Fluent controls, keyboard key button)
+  OpenCidoo.Cli/             net8.0-windows, opencidoo.exe                          [implemented, 0.7.0]
+    probe | info | dump | backup | restore | light | keys | settings | macros | magnetic
+  OpenCidoo.App/             net8.0-windows WPF (MVVM)                            [implemented, 0.7.0]
+    MainWindow + Views (Device, Lighting, Keys, Key test, Macros, Magnetic, Settings, About)
+    ViewModels (one per page, DeviceService with one serialized session and auto-reconnect)
+    Services/DeviceService (single HID session, hot-plug watcher, reconnect + page reload)
+    Infrastructure/Localization (EN/RU/ZH dictionaries, runtime language switch),
     Infrastructure/ThemeManager, WindowBackdrop (DWM Mica, dark title bar, rounded corners)
+    Themes/Light.xaml, Themes/Dark.xaml, Themes/Styles.xaml (Fluent controls, keyboard key button)
+    Assets/opencidoo.ico (original app icon: blue keycap with a pink heart)
 tests/
-  Cidoo.Core.Tests/      xUnit: live-capture golden packets, session, parsers, services, JSON [158 tests]
+  OpenCidoo.Core.Tests/      xUnit: live-capture golden packets, session, parsers, services, JSON,
+                             restore, gamepad mode, trigger events                         [171 tests]
 ```
 
 ### Data flow
@@ -60,7 +66,7 @@ DeviceSession  ──▶  IHidTransport (HidDevice)
   response matcher + timeout        Read loop:  [0x01][cmd][data...] → packet[63]
   retry policy, heartbeat           └─▶ pending waiter / PacketObserved / Trace
         ▼
-Packet codecs (Cidoo.Core)
+Packet codecs (OpenCidoo.Core)
 ```
 
 Implemented details (stage 1):
@@ -107,20 +113,34 @@ Implemented details (stage 1):
 - Magnetic settings (stage 6): `MagneticService` reads/writes per-key triggers (`0x21` [4]=`0x18`
   groups, fire-and-forget, read-back verified per key; reset sub `0x06`), dead band (`0x26`, 5
   pages with ACK) and switch types (`0x25`, 3 pages with ACK) with read-modify-write, SOCD data
-  (`0x24`, 2 pages with ACK) and power toggle. Paged/ACK writes reuse the vendor pattern (100 ms
-  ACK wait, fire-and-forget fallback). Calibration/ADC, advanced keys and gamepad mode are not
-  exposed.
-- Desktop app (stage 7): WPF MVVM, no third-party packages. `DeviceService` owns one HID
-  session and serializes all page operations; each page ViewModel loads its data on activation and
-  runs writes through the same Core services as the CLI. `WindowBackdrop` sets DWM rounded corners,
-  dark title bar attribute and the Windows 11 Mica backdrop (`DWMWA_SYSTEMBACKDROP_TYPE = 2`,
-  `DwmExtendFrameIntoClientArea(-1)`, transparent WPF background, `WindowChrome GlassFrameThickness=-1`);
-  on older Windows it falls back to a solid themed background. Themes are two `ResourceDictionary`
-  files (`Light.xaml` / `Dark.xaml`) swapped at runtime; controls (buttons, toggle switch, slider,
-  text box, combo box, navigation list, key button, palette swatch) are styled in `Styles.xaml`.
-  The visual keyboard uses the layout rectangles from `C80KeyLayout` on a 640 x 264 canvas and is
-  shared by the Lighting per-key editor and the Keys page. The app accepts an optional startup page
-  and theme override: `Cidoo.exe [page] [light|dark]`.
+  (`0x24`, 2 pages with ACK) and power toggle, gamepad mode (`0x14` [1]=`0x03` [4]=`0x01`
+  [5]=mode; the current mode is derived from the gamepad product id, `0xC366` → 1, `0xC367` → 2,
+  otherwise 0 — write-only, not readable) and the trigger-test mode (`0x21` [4]=`0x18` [5]=`0x02`
+  open with 22 column bitmasks, `[5]=0x03` close; the keyboard streams unsolicited travel events
+  `0x21` [5]=`0x01` row/col/travel while keys move). Paged/ACK writes reuse the vendor pattern
+  (100 ms ACK wait, fire-and-forget fallback). Calibration/ADC and advanced keys are not exposed.
+- Restore (0.7.0): `ConfigRestorer` takes a parsed `DeviceBackup` and writes back lighting (main/
+  side config + per-key L0/L1), keymap layers, macros, SOCD, switch types, dead band, all 132
+  triggers and settings (locks, poll rate, gamepad mode), verifying every section by reading it
+  back. Sections can be skipped with `RestoreOptions` (`--no-lighting ... --no-triggers`); writes
+  still run through the normal services and never touch the bootloader. `opencidoo restore --in`.
+- Desktop app (stage 7, extended in 0.7.0): WPF MVVM, no third-party packages. `DeviceService`
+  owns one HID session, serializes all page operations and runs a one-second watcher that detects a
+  disconnected keyboard and reconnects automatically after a replug or the brief USB re-enumeration
+  caused by a poll-rate change; the active page reloads its data once the device is back. Each page
+  ViewModel loads its data on activation and runs writes through the same Core services as the CLI.
+  `WindowBackdrop` sets DWM rounded corners, dark title bar attribute and the Windows 11 Mica
+  backdrop (`DWMWA_SYSTEMBACKDROP_TYPE = 2`, `DwmExtendFrameIntoClientArea(-1)`, transparent WPF
+  background, `WindowChrome GlassFrameThickness=-1`); on older Windows it falls back to a solid
+  themed background. Themes are two `ResourceDictionary` files (`Light.xaml` / `Dark.xaml`) swapped
+  at runtime; controls (buttons, toggle switch, slider, text box, combo box, navigation list, key
+  button, palette swatch) are styled in `Styles.xaml`. The visual keyboard uses the layout
+  rectangles from `C80KeyLayout` on a 640 x 264 canvas and is shared by the Lighting per-key editor,
+  the Keys page and the Key test page. `Localization` holds EN/RU/ZH dictionaries; switching the
+  language in the title bar rebuilds the current page without a restart and is saved to
+  `%LOCALAPPDATA%\OpenCidoo\settings.json`. The app accepts optional startup arguments:
+  `OpenCidoo.exe [page] [light|dark] [en|ru|zh]`. Closing the window awaits device shutdown
+  (including leaving trigger-test mode) before the window actually closes.
 
 ## Safety rules
 
@@ -134,14 +154,19 @@ Implemented details (stage 1):
 
 ## UI direction (stage 7)
 
-Fluent Design **in the style of Wintoys**, not a clone of its layout or assets:
+The interface follows Fluent Design (Mica, nav rail, cards, light/dark, Segoe UI Variable, system
+accent) — an original layout and an original app icon, not a copy of another app's layout or
+assets:
 
 - Mica backdrop via `DwmSetWindowAttribute` (`DWMWA_SYSTEMBACKDROP_TYPE`, `DWMWA_USE_IMMERSIVE_DARK_MODE`,
   rounded corners) and a custom title bar extended into the client area.
-- Left navigation rail with icons (Device, Lighting, Keys, Macros, Magnetic, Settings, About);
-  page header + rounded card sections, toggle rows and sliders styled in Fluent style.
+- Left navigation rail with icons (Device, Lighting, Keys, Key test, Macros, Magnetic, Settings,
+  About); page header + rounded card sections, toggle rows and sliders styled in Fluent style.
 - Segoe UI Variable; light/dark theme following Windows; system accent colour.
-- All custom styles live in `Cidoo.App/Themes` as WPF resource dictionaries; no WinUI/Windows App
+- Original app icon (`Assets/opencidoo.ico`): rounded gradient tile with a light-blue keycap and a
+  pink heart.
+- Localized UI in English, Russian and Simplified Chinese; language switcher in the title bar.
+- All custom styles live in `OpenCidoo.App/Themes` as WPF resource dictionaries; no WinUI/Windows App
   SDK dependency.
 
 ## Verification plan
@@ -149,16 +174,18 @@ Fluent Design **in the style of Wintoys**, not a clone of its layout or assets:
 | Phase | Deliverable | Verified by | Status |
 |---|---|---|---|
 | 0 | Research docs, decoder tool, live probe | Handshake + product info read from the C80 | done |
-| 1 | `Cidoo.Hid` + `Cidoo.Core` session + CLI `info`/`dump` | CLI reproduces `docs/protocol.md` on the C80; 26 unit tests | **done** |
-| 2 | Read full config (lighting, keymap, macros, settings) into a backup | Backup round-trips; changes after a manual edit are captured | **done** — `cidoo backup`, 1.9 s, 448 packets, 75 tests |
-| 3 | Lighting writes (effects, per-key) | Change lighting from CLI, observe on device, persists after replug | **done (read-back)** — `cidoo light set`, `cidoo light perkey set`; 83 tests; original state restored. Replug persistence to be confirmed by hand |
-| 4 | Keymap / Fn / settings writes | Remap a key, press it, verify; restore from backup | **done (read-back)** — `cidoo keys set/clear`, `cidoo settings set`; slot A→B (default) and S→C (Fn), lockWin 1→0→1, poll rate 8→4→8; original state restored; 127 tests |
-| 5 | Macros | Record and play a macro on hardware | **done (read-back)** — `cidoo macros set/bind/clear`; slot 0 with 2 steps written and read back, bound to key slot 68, unbound and cleared; 142 tests. Physical key-press playback left to manual check |
-| 6 | Magnetic settings (dead band, rapid trigger, SOCD, calibration, poll rate, gamepad) | Read-modify-write round-trip + observable effect | **done (read-back)** — `cidoo magnetic trigger/deadband/axis/socd ...`; trigger key 68 170→200→170 + reset, dead band key 68 5/7 + reset, axis 0x14 normalised to 0x07 then restored 0x13, SOCD config + power on/off; final state equals pre-test backup; 158 tests. Calibration/ADC, advanced keys and gamepad mode not exposed |
-| 7 | WPF app | Manual use on the C80; works with network disabled | **done** — Wintoys-style Fluent UI (Mica, nav rail, cards, light/dark), pages Device/Lighting/Keys/Macros/Magnetic/Settings/About; every page launched against a live C80 and checked visually (light + dark); CLI/Core writes verified; app writes call the same read-back-verified services. Remaining: backup restore UI, calibration/advanced keys/gamepad UI, RU localization |
+| 1 | `OpenCidoo.Hid` + `OpenCidoo.Core` session + CLI `info`/`dump` | CLI reproduces `docs/protocol.md` on the C80; 26 unit tests | **done** |
+| 2 | Read full config (lighting, keymap, macros, settings) into a backup | Backup round-trips; changes after a manual edit are captured | **done** — `opencidoo backup`, 1.9 s, 448 packets, 75 tests |
+| 3 | Lighting writes (effects, per-key) | Change lighting from CLI, observe on device, persists after replug | **done (read-back)** — `opencidoo light set`, `opencidoo light perkey set`; 83 tests; original state restored. Replug persistence to be confirmed by hand |
+| 4 | Keymap / Fn / settings writes | Remap a key, press it, verify; restore from backup | **done (read-back)** — `opencidoo keys set/clear`, `opencidoo settings set`; slot A→B (default) and S→C (Fn), lockWin 1→0→1, poll rate 8→4→8; original state restored; 127 tests |
+| 5 | Macros | Record and play a macro on hardware | **done (read-back)** — `opencidoo macros set/bind/clear`; slot 0 with 2 steps written and read back, bound to key slot 68, unbound and cleared; 142 tests. Physical key-press playback left to manual check |
+| 6 | Magnetic settings (dead band, rapid trigger, SOCD, calibration, poll rate, gamepad) | Read-modify-write round-trip + observable effect | **done (read-back)** — `opencidoo magnetic trigger/deadband/axis/socd ...`; trigger key 68 170→200→170 + reset, dead band key 68 5/7 + reset, axis 0x14 normalised to 0x07 then restored 0x13, SOCD config + power on/off; final state equals pre-test backup; 158 tests. Calibration/ADC and advanced keys not exposed |
+| 7 | WPF app | Manual use on the C80; works with network disabled | **done** — Fluent UI (Mica, nav rail, cards, light/dark, original icon), pages Device/Lighting/Keys/Macros/Magnetic/Settings/About; every page launched against a live C80 and checked visually (light + dark); CLI/Core writes verified; app writes call the same read-back-verified services |
+| 8 | 0.7.0 polish | Restore, auto-reconnect, localization, key test, gamepad mode | **done** — `ConfigRestorer` + `opencidoo restore --in` verified live on the heart backup (every section read back, 46-key heart restored); Key test page + trigger-test open/close on the C80; gamepad mode packet documented (only mode 0 observed on C80); language switch EN/RU/ZH; app reconnects after USB re-enumeration; 171 tests |
 
 ## Open decisions
 
 - Whether to ship a portable self-contained single-file build (`dotnet publish -r win-x64
   --self-contained`) — proposed for releases.
-- UI localization: English + Russian (follow the system language, with a manual switch).
+- Wider device support (other CIDOO / Witmod models) — only the CIDOO C80 is supported for now.
+- Advanced keys (`0x22`) and calibration/ADC sub-commands in the UI — documented, not exposed yet.
